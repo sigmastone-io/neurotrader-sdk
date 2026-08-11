@@ -1,0 +1,200 @@
+use dyn_clone::DynClone;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+use neurotrader_market_data::{AssetId, Ticker, TickerId};
+
+use crate::quant::OHLC;
+use crate::quant::algorithm::{AlgorithmId, Category, Definition};
+use crate::quant::indicators::IndicatorSet;
+use crate::trading::{Action, Holding, Order};
+
+/// Trait defining the interface for trading algorithms.
+///
+/// An algorithm must implement methods for initialization, validation, and
+/// execution within a simulation context. It receives market data, simulation
+/// state, and produces a decision to be filed in the market. The decisions are
+/// either new orders to be filed, changes to existing orders, (e.g.,
+/// cancellations or modifications, closing trades, etc.), or None if no action
+/// is taken.
+pub trait Adapter: DynClone + Send + Sync {
+    /// Convenience method to get the algorithm ID from its definition
+    fn id(&self) -> &AlgorithmId {
+        &self.definition().id
+    }
+
+    /// Convenience method to get the algorithm name from its definition
+    fn name(&self) -> &str {
+        &self.definition().name.as_str()
+    }
+
+    /// Convenience method to get the algorithm description from its definition
+    fn description(&self) -> &str {
+        &self.definition().description.as_str()
+    }
+
+    /// Convenience method to get the algorithm category from its definition
+    fn category(&self) -> &HashSet<Category> {
+        &self.definition().category
+    }
+
+    /// Get the current parameters of the algorithm as a JSON value.
+    fn parameters(&self) -> Option<Value>;
+
+    /// Get the algorithm definition, including metadata and parameter schema
+    /// Implementors should return maintain an owned AlgorithmDefinition and return it here
+    /// This method should have been non-self, but Rust does not support dyn-compatible static
+    /// methods
+    fn definition(&self) -> &Definition;
+
+    /// Validate the algorithm against the provided simulation settings. This must be invoked before
+    /// initialization and running to ensure that all preconditions of the algorithm are met.
+    fn validate(&self, tickers: Vec<Ticker>) -> Result<(), AlgorithmError>;
+
+    /// The indicators this instance needs, as a JSON [`Declaration`], or `None` for an algorithm
+    /// that needs none.
+    ///
+    /// A *declaration* and nothing else: it does not ask the engine to compute anything. The engine
+    /// never learns what a moving average is — the values are produced here, by
+    /// [`IndicatorSet`], which the provided [`initialize`](Self::initialize) builds and the provided
+    /// [`run`](Self::run) feeds. What the strategy author writes is the declaration and
+    /// `set.value(handle)`.
+    ///
+    /// It is a JSON string rather than a Rust type because algorithms are meant to become plugins,
+    /// possibly not written in Rust. It belongs to the *instance*: parameters can change a period,
+    /// so what an instance actually needs depends on how it was constructed.
+    /// [`Definition::indicators`] carries the same document rendered with the default parameters,
+    /// which is what the catalog shows.
+    ///
+    /// [`Declaration`]: crate::quant::indicators::Declaration
+    /// [`Definition::indicators`]: crate::quant::algorithm::Definition::indicators
+    fn indicators(&self) -> Option<&str> {
+        None
+    }
+
+    /// Where this instance keeps its built indicators. Required of any algorithm that declares some
+    /// — the trait has the machinery but, having no fields, nowhere to put it.
+    fn indicator_set(&self) -> Option<&IndicatorSet> {
+        None
+    }
+
+    /// The same slot, to build into and to update through.
+    fn indicator_set_mut(&mut self) -> Option<&mut IndicatorSet> {
+        None
+    }
+
+    /// The seed this instance's randomness is to be drawn from, supplied once before
+    /// [`initialize`](Self::initialize).
+    ///
+    /// The host derives it per instance from the run's own seed, which is recorded in `info.json` —
+    /// so an algorithm that draws everything from here makes a run replayable, and one that reaches
+    /// for `rand::rng()` or the clock makes it not. That is the whole of the contract: the engine
+    /// guarantees the seed, the author guarantees the strategy uses it (see [`crate::determinism`]).
+    ///
+    /// A resumed run is handed the *same* seed again, not a fresh one, so an algorithm that keeps a
+    /// generator must save its cursor in [`store_state`](Self::store_state) — re-seeding alone would
+    /// replay every draw the run had already made.
+    ///
+    /// Optional to implement: an algorithm that decides nothing at random has nothing to do with it.
+    fn seed(&mut self, seed: u64) {
+        let _ = seed;
+    }
+
+    /// Prepares this instance for a run against `tickers`.
+    ///
+    /// Provided, and what the engine calls: it builds the declared indicators first, so that
+    /// [`setup`](Self::setup) can already resolve its handles, and then hands over to the algorithm.
+    /// An algorithm implements `setup`; overriding this instead means its indicators are never
+    /// built.
+    fn initialize(&mut self, tickers: Vec<Ticker>) -> Result<(), AlgorithmError> {
+        // Copied out because the borrow of `self` the declaration comes from would otherwise still
+        // be live when the set below is written back into it.
+        if let Some(declaration) = self.indicators().map(str::to_owned) {
+            let set = IndicatorSet::build(&declaration, &tickers)?;
+            let Some(slot) = self.indicator_set_mut() else {
+                return Err(crate::quant::indicators::IndicatorError::NoStorage.into());
+            };
+            *slot = set;
+        }
+        self.setup(tickers)
+    }
+
+    /// Everything this algorithm needs to do before the first candle: resolve its tickers, look up
+    /// its indicator handles, reset whatever it carries between runs.
+    fn setup(&mut self, tickers: Vec<Ticker>) -> Result<(), AlgorithmError>;
+
+    /// Run the algorithm logic for the current execution set, producing a set of actions to be
+    /// taken.
+    ///
+    /// Provided, and what the engine calls: it feeds this candle to the declared indicators before
+    /// the strategy sees anything, so [`step`](Self::step) always reads values that include the
+    /// candle it is deciding on. An algorithm implements `step`; overriding this instead means its
+    /// indicators are never updated.
+    fn run(&mut self, holdings: &HashMap<AssetId, Holding>, open_orders: &[Order], market_state: &HashMap<TickerId, OHLC>) -> Vec<Action> {
+        if let Some(set) = self.indicator_set_mut() {
+            set.update(market_state);
+        }
+        self.step(holdings, open_orders, market_state)
+    }
+
+    /// The strategy itself: one candle set in, the actions it wants taken out.
+    ///
+    /// `open_orders` is the business this instance still has outstanding with the broker: everything
+    /// it submitted that has neither traded nor died. It is supplied rather than remembered because
+    /// an algorithm knows what it asked for but not what became of it — the broker is the only thing
+    /// that knows whether an entry filled, whether a bracket is still protecting a position, or
+    /// whether the collateral it is holding has been given back.
+    fn step(&mut self, holdings: &HashMap<AssetId, Holding>, open_orders: &[Order], market_state: &HashMap<TickerId, OHLC>) -> Vec<Action>;
+
+    /// Everything this instance would need to be put back exactly as it is now, for a run that is
+    /// being paused.
+    ///
+    /// The shape of the value is the algorithm's own business — nothing outside it is ever
+    /// interpreted, only stored beside the run's other artifacts and handed back to
+    /// [`restore_state`](Self::restore_state). Optional to implement: the default reports `None`,
+    /// which is the honest answer for an algorithm that derives everything it needs from the
+    /// candles and the open orders it is given.
+    ///
+    /// Note what does *not* belong here. What the algorithm has working with the broker: open orders
+    /// are supplied to [`run`](Self::run) rather than remembered, and a resume restores them from the
+    /// broker's own state. And its declared indicators: those are captured and put back through
+    /// [`indicator_set`](Self::indicator_set), by the same machinery that built them, without the
+    /// algorithm implementing anything. This is for what only the algorithm knows — a position in a
+    /// schedule, a random generator's cursor.
+    fn store_state(&self) -> Option<Value> {
+        None
+    }
+
+    /// Puts back what [`store_state`](Self::store_state) produced.
+    ///
+    /// Called once on a resumed run, immediately after [`initialize`](Self::initialize), so it
+    /// overwrites a cold start rather than competing with one. The default ignores the payload,
+    /// which is correct for an algorithm that stores nothing — it will never be handed one it did
+    /// not produce.
+    ///
+    /// A payload this algorithm cannot read is an error rather than something to carry on from:
+    /// resuming with half-restored indicators would silently produce different decisions from the
+    /// ones the run was making before the pause, which is worse than refusing to resume.
+    fn restore_state(&mut self, state: &Value) -> Result<(), AlgorithmError> {
+        let _ = state;
+        Ok(())
+    }
+}
+
+// Make Adapter implement Clone
+dyn_clone::clone_trait_object!(Adapter);
+
+#[derive(thiserror::Error, Debug)]
+pub enum AlgorithmError {
+    #[error("Algorithm Not Found: {0}")]
+    NotFound(String),
+
+    #[error("Invalid Parameters for Algorithm {0}: {1}")]
+    InvalidParameters(String, String),
+
+    #[error("Algorithm Validation Error: {0}")]
+    ValidationError(String),
+
+    #[error("Algorithm Execution Error: {0}")]
+    ExecutionError(String),
+}
