@@ -96,8 +96,11 @@ pub fn encode_request(candles: &[NtCandle], holdings: &[NtHolding], orders: &[Nt
     Ok(at)
 }
 
+/// The three arrays of a `Step` request, borrowed out of the host's buffer.
+pub type StepRequest<'a> = (&'a [NtCandle], &'a [NtHolding], &'a [NtOrderView]);
+
 /// Reads a request back, borrowing the arrays in place.
-pub fn decode_request(input: &[u8]) -> Result<(&[NtCandle], &[NtHolding], &[NtOrderView]), AbiError> {
+pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
     check(input, size_of::<StepRequestHeader>())?;
     let header: StepRequestHeader = read_one(input, 0);
     let needed = header.encoded_len();
@@ -154,7 +157,7 @@ pub fn decode_reply(input: &[u8]) -> Result<(&[NtAction], &[f64]), AbiError> {
 }
 
 fn check(buffer: &[u8], needed: usize) -> Result<(), AbiError> {
-    if buffer.as_ptr() as usize % BUFFER_ALIGN != 0 {
+    if !(buffer.as_ptr() as usize).is_multiple_of(BUFFER_ALIGN) {
         return Err(AbiError::Misaligned);
     }
     if buffer.len() < needed {

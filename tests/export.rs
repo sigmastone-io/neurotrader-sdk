@@ -1,0 +1,405 @@
+//! The generated exports, driven the way the engine will drive them.
+//!
+//! `export_algorithms!` produces `extern "C"` symbols, and a macro is only checked when it is
+//! expanded — so a library that does not expand it somewhere is a library whose FFI has never been
+//! compiled. Expanding it into a test binary costs nothing and exercises the real thing: the same
+//! generated functions, called through the same signatures, over the same buffers.
+//!
+//! What is deliberately *not* here is a `cdylib` and a `dlopen`. That is the host's half, and it
+//! belongs to the engine's test suite; everything below the symbol boundary is what this crate owns.
+
+use std::collections::{HashMap, HashSet};
+
+use neurotrader_market_data::{AssetId, Ticker, TickerId};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use neurotrader_sdk::abi::{Manifest, Method, Status, frame};
+use neurotrader_sdk::prelude::*;
+use neurotrader_sdk::quant::OHLC;
+
+/// The id is fixed rather than minted, because it is what `nt_instance_new` addresses and the test
+/// has to be able to ask for the wrong one too.
+const TOY_ID: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
+
+/// An algorithm with just enough behaviour to prove a call arrived: it buys once, on the candle its
+/// parameter names, and reports what it was handed so the test can check the arrays crossed intact.
+#[derive(Clone, Default)]
+struct Toy {
+    buy_on: u64,
+    seen: u64,
+    seed: u64,
+    holdings_seen: usize,
+    orders_seen: usize,
+}
+
+impl Toy {
+    fn definition() -> Definition {
+        Definition {
+            id: AlgorithmId::from(Uuid::from_u128(TOY_ID)),
+            name: "Toy".to_owned(),
+            description: "Buys once, on a candle of its choosing.".to_owned(),
+            category: HashSet::from([Category::Test]),
+            parameter_schema: Some(json!({ "type": "object" })),
+            indicators: None,
+        }
+    }
+
+    fn new(parameters: Option<Value>) -> Self {
+        let buy_on = parameters
+            .as_ref()
+            .and_then(|value| value.get("buy_on"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        Self { buy_on, ..Self::default() }
+    }
+}
+
+impl Adapter for Toy {
+    fn definition(&self) -> &Definition {
+        // A leak, and acceptable in a test double: the trait wants a reference to something the
+        // instance owns, and a real algorithm keeps its definition in a field.
+        Box::leak(Box::new(Toy::definition()))
+    }
+
+    fn parameters(&self) -> Option<Value> {
+        Some(json!({ "buy_on": self.buy_on }))
+    }
+
+    fn seed(&mut self, seed: u64) {
+        self.seed = seed;
+    }
+
+    fn validate(&self, tickers: Vec<Ticker>) -> Result<(), AlgorithmError> {
+        if tickers.is_empty() {
+            return Err(AlgorithmError::ValidationError("this toy needs a ticker".to_owned()));
+        }
+        Ok(())
+    }
+
+    fn setup(&mut self, _tickers: Vec<Ticker>) -> Result<(), AlgorithmError> {
+        self.seen = 0;
+        Ok(())
+    }
+
+    fn step(&mut self, holdings: &HashMap<AssetId, Holding>, open_orders: &[Order], market_state: &HashMap<TickerId, OHLC>) -> Vec<Action> {
+        self.seen += 1;
+        self.holdings_seen = holdings.len();
+        self.orders_seen = open_orders.len();
+        if self.seen != self.buy_on {
+            return vec![];
+        }
+        let Some(ticker) = market_state.keys().next() else {
+            return vec![];
+        };
+        vec![Action::SubmitOrder {
+            initiator: AlgorithmInstanceId::default(),
+            order: Order::new_market_order(*ticker, OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled),
+        }]
+    }
+
+    fn store_state(&self) -> Option<Value> {
+        Some(json!({ "seen": self.seen, "seed": self.seed }))
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<(), AlgorithmError> {
+        self.seen = state
+            .get("seen")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| AlgorithmError::ValidationError("no seen".to_owned()))?;
+        Ok(())
+    }
+}
+
+neurotrader_sdk::export_algorithms!(Toy);
+
+// ---------------------------------------------------------------------------------------------
+// The host's side of a call, written once so the tests below read as the sequence they describe.
+// ---------------------------------------------------------------------------------------------
+
+/// Calls one method, growing the buffer once if the plugin says it must — which is the whole of the
+/// no-allocation-crosses protocol, from the caller's end.
+fn call(handle: u64, method: Method, input: &[u8]) -> (i32, Vec<u8>) {
+    call_raw(handle, method.as_raw(), input)
+}
+
+/// The same, by tag rather than by name — which is how a host built against a later SDK would reach
+/// a method this build has no variant for.
+fn call_raw(handle: u64, method: u32, input: &[u8]) -> (i32, Vec<u8>) {
+    let mut buffer = frame::AlignedBuffer::with_capacity(64);
+    let mut len = 0usize;
+
+    let mut status = unsafe {
+        nt_instance_call(
+            handle,
+            method,
+            input.as_ptr(),
+            input.len(),
+            buffer.as_mut_slice().as_mut_ptr(),
+            buffer.capacity(),
+            &mut len,
+        )
+    };
+    if status == Status::BufferTooSmall.as_raw() {
+        buffer.reserve(len);
+        status = unsafe {
+            nt_instance_call(
+                handle,
+                method,
+                input.as_ptr(),
+                input.len(),
+                buffer.as_mut_slice().as_mut_ptr(),
+                buffer.capacity(),
+                &mut len,
+            )
+        };
+    }
+    (status, buffer.as_slice()[..len].to_vec())
+}
+
+fn manifest() -> Manifest {
+    let mut buffer = vec![0u8; 4096];
+    let mut len = 0usize;
+    let status = unsafe { nt_manifest(buffer.as_mut_ptr(), buffer.len(), &mut len) };
+    assert_eq!(status, Status::Ok.as_raw());
+    serde_json::from_slice(&buffer[..len]).expect("the manifest is JSON")
+}
+
+fn new_instance(id: Uuid, parameters: Option<Value>, seed: u64) -> Result<u64, i32> {
+    let raw = id.into_bytes();
+    let params = parameters.map(|value| serde_json::to_vec(&value).unwrap()).unwrap_or_default();
+    let mut handle = 0u64;
+    let status = unsafe { nt_instance_new(raw.as_ptr(), params.as_ptr(), params.len(), seed, &mut handle) };
+    if status == Status::Ok.as_raw() { Ok(handle) } else { Err(status) }
+}
+
+fn ticker_json() -> Vec<u8> {
+    // One real ticker from the catalog: `setup` and `validate` take the tickers the run resolved,
+    // and building one by hand would be testing this file's idea of a ticker rather than the wire.
+    let catalog = neurotrader_market_data::Catalog;
+    let ticker = catalog.tickers().first().expect("the catalog has tickers");
+    serde_json::to_vec(&vec![ticker]).expect("a ticker is serializable")
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_library_reports_the_abi_it_was_built_against() {
+    assert_eq!(nt_abi_version(), neurotrader_sdk::abi::ABI_VERSION);
+}
+
+#[test]
+fn the_manifest_lists_every_algorithm_the_library_publishes() {
+    let manifest = manifest();
+
+    assert_eq!(manifest.abi_version, neurotrader_sdk::abi::ABI_VERSION);
+    assert_eq!(manifest.sdk_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.algorithms.len(), 1);
+    assert_eq!(manifest.algorithms[0].id, AlgorithmId::from(Uuid::from_u128(TOY_ID)));
+    assert_eq!(manifest.algorithms[0].name, "Toy");
+}
+
+/// The first call the host makes with a buffer it guessed at. It must be told the length, not given
+/// a truncated answer.
+#[test]
+fn a_buffer_too_small_reports_the_length_needed_and_writes_nothing() {
+    let mut tiny = [0u8; 4];
+    let mut len = 0usize;
+
+    let status = unsafe { nt_manifest(tiny.as_mut_ptr(), tiny.len(), &mut len) };
+
+    assert_eq!(status, Status::BufferTooSmall.as_raw());
+    assert!(len > tiny.len(), "the host is told how much to grow to");
+    assert_eq!(tiny, [0u8; 4], "nothing is written into a buffer that will not hold the answer");
+}
+
+#[test]
+fn an_algorithm_this_library_does_not_publish_is_refused() {
+    let status = new_instance(Uuid::from_u128(0xdead_beef), None, 1).unwrap_err();
+    assert_eq!(status, Status::UnknownAlgorithm.as_raw());
+}
+
+#[test]
+fn an_instance_takes_its_parameters_and_its_seed() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), Some(json!({ "buy_on": 3 })), 99).expect("the toy is published");
+
+    let (status, payload) = call(handle, Method::Parameters, &[]);
+    assert_eq!(status, Status::Ok.as_raw());
+    let parameters: Value = serde_json::from_slice(&payload).expect("parameters are JSON");
+    assert_eq!(parameters["buy_on"], 3);
+
+    // The seed is applied before anything else the instance does, so it is already in the state the
+    // instance would save.
+    let (status, payload) = call(handle, Method::StoreState, &[]);
+    assert_eq!(status, Status::Ok.as_raw());
+    let state: Value = serde_json::from_slice(&payload).expect("state is JSON");
+    assert_eq!(state["algorithm"]["seed"], 99);
+
+    assert_eq!(unsafe { nt_instance_free(handle) }, Status::Ok.as_raw());
+}
+
+/// An algorithm with no parameters is handed nothing, not a JSON `null` it would have to tell apart
+/// from a parameter someone set to null.
+#[test]
+fn absent_parameters_cross_as_an_empty_payload() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+    let (status, payload) = call(handle, Method::Indicators, &[]);
+
+    assert_eq!(status, Status::Ok.as_raw());
+    assert!(payload.is_empty(), "an algorithm that declares no indicators sends no document");
+
+    unsafe { nt_instance_free(handle) };
+}
+
+/// The algorithm's own refusal, carried as its message rather than reduced to a code — and the
+/// status says it was the strategy that refused, not the boundary that failed.
+#[test]
+fn an_algorithm_that_refuses_says_why() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+
+    let (status, payload) = call(handle, Method::Validate, b"[]");
+
+    assert_eq!(status, Status::Refused.as_raw());
+    assert!(
+        String::from_utf8_lossy(&payload).contains("this toy needs a ticker"),
+        "the message is the algorithm's own"
+    );
+
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn a_step_carries_the_arrays_across_and_brings_actions_back() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), Some(json!({ "buy_on": 1 })), 7).expect("the toy is published");
+    let tickers = ticker_json();
+    assert_eq!(call(handle, Method::Setup, &tickers).0, Status::Ok.as_raw());
+
+    let ticker = TickerId::from(Uuid::from_u128(42));
+    let candles = [neurotrader_sdk::abi::NtCandle::new(&ticker, &OHLC::one())];
+    let holdings = [neurotrader_sdk::abi::NtHolding::new(
+        &AssetId::from(Uuid::from_u128(7)),
+        &Holding::new(1_000.0),
+    )];
+
+    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 1, 0));
+    let written = frame::encode_request(&candles, &holdings, &[], request.as_mut_slice()).expect("sized for it");
+
+    let (status, payload) = call(handle, Method::Step, &request.as_slice()[..written]);
+    assert_eq!(status, Status::Ok.as_raw());
+
+    let words = aligned(&payload);
+    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, payload.len()) };
+    let (actions, values) = frame::decode_reply(bytes).expect("the plugin's own reply");
+    assert_eq!(actions.len(), 1, "the toy buys on its first candle");
+    assert_eq!(actions[0].kind, neurotrader_sdk::abi::record::tag::ACTION_SUBMIT);
+    assert_eq!(actions[0].ticker, ticker.0.into_bytes(), "the ticker it saw is the ticker it traded");
+    assert!(values.is_empty(), "an algorithm that declares no indicators reports no values");
+
+    unsafe { nt_instance_free(handle) };
+}
+
+/// `Step` is the only method that changes the algorithm, so the buffer-too-small retry must serve
+/// the reply that was already computed rather than run the candle again.
+///
+/// This is not hypothetical: the toy buys on a candle it counts to, and a retry that re-ran it would
+/// skip straight past that candle and buy nothing — which is precisely how this was found.
+#[test]
+fn a_step_whose_reply_did_not_fit_is_not_run_a_second_time() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), Some(json!({ "buy_on": 1 })), 7).expect("the toy is published");
+    call(handle, Method::Setup, &ticker_json());
+
+    let candles = [neurotrader_sdk::abi::NtCandle::new(&TickerId::from(Uuid::from_u128(42)), &OHLC::one())];
+    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0));
+    let written = frame::encode_request(&candles, &[], &[], request.as_mut_slice()).expect("sized for it");
+    let request = &request.as_slice()[..written];
+
+    // A buffer that cannot hold one action, so the first attempt must come back short.
+    let mut tiny = frame::AlignedBuffer::with_capacity(16);
+    let mut len = 0usize;
+    let short = unsafe {
+        nt_instance_call(
+            handle,
+            Method::Step.as_raw(),
+            request.as_ptr(),
+            request.len(),
+            tiny.as_mut_slice().as_mut_ptr(),
+            tiny.capacity(),
+            &mut len,
+        )
+    };
+    assert_eq!(short, Status::BufferTooSmall.as_raw());
+    assert_eq!(len, frame::reply_len(1, 0), "the length needed is the reply it already computed");
+
+    // The retry, which must deliver that same reply.
+    let (status, payload) = call(handle, Method::Step, request);
+    assert_eq!(status, Status::Ok.as_raw());
+    let words = aligned(&payload);
+    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, payload.len()) };
+    let (actions, _) = frame::decode_reply(bytes).expect("the plugin's own reply");
+    assert_eq!(actions.len(), 1, "the candle happened once, and its one action survived the retry");
+
+    // And the candle really did only happen once: the toy buys on its first and never again.
+    let (_, payload) = call(handle, Method::Step, request);
+    let words = aligned(&payload);
+    let bytes = unsafe { std::slice::from_raw_parts(words.as_ptr() as *const u8, payload.len()) };
+    let (actions, _) = frame::decode_reply(bytes).expect("the plugin's own reply");
+    assert!(actions.is_empty(), "the next candle is the toy's second, not its third");
+
+    unsafe { nt_instance_free(handle) };
+}
+
+/// The reply is read back out of a fresh aligned buffer: `Vec<u8>` is 1-aligned, which is exactly
+/// the mistake the alignment check exists to catch, and a test that fell into it would be testing
+/// the check rather than the reply.
+fn aligned(payload: &[u8]) -> Vec<u64> {
+    let mut words = vec![0u64; payload.len().div_ceil(8)];
+    unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), words.as_mut_ptr() as *mut u8, payload.len()) };
+    words
+}
+
+#[test]
+fn state_goes_out_and_comes_back() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+    let tickers = ticker_json();
+    call(handle, Method::Setup, &tickers);
+
+    let saved = json!({ "algorithm": { "seen": 12, "seed": 1 } });
+    let payload = serde_json::to_vec(&saved).unwrap();
+    assert_eq!(call(handle, Method::RestoreState, &payload).0, Status::Ok.as_raw());
+
+    let (status, out) = call(handle, Method::StoreState, &[]);
+    assert_eq!(status, Status::Ok.as_raw());
+    let state: Value = serde_json::from_slice(&out).expect("state is JSON");
+    assert_eq!(state["algorithm"]["seen"], 12, "the instance came back where it left off");
+
+    unsafe { nt_instance_free(handle) };
+}
+
+/// A host built against a later SDK may ask for a method this plugin was never compiled to answer.
+/// That is not a fault and must not be reported as one.
+#[test]
+fn a_method_this_library_does_not_know_is_not_a_fault() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+
+    let (status, _) = call_raw(handle, 9_999, &[]);
+
+    assert_eq!(status, Status::UnknownMethod.as_raw());
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn a_handle_that_was_never_issued_is_refused() {
+    let mut len = 0usize;
+    let status = unsafe { nt_instance_call(0, Method::Parameters.as_raw(), std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut len) };
+    assert_eq!(status, Status::InvalidHandle.as_raw());
+}
+
+/// The one double-free this design can catch: the magic word is cleared before the box is dropped,
+/// so a second free sees a handle that is no longer an instance rather than dropping freed memory.
+#[test]
+fn freeing_the_same_handle_twice_is_refused_the_second_time() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+
+    assert_eq!(unsafe { nt_instance_free(handle) }, Status::Ok.as_raw());
+    assert_eq!(unsafe { nt_instance_free(handle) }, Status::InvalidHandle.as_raw());
+}

@@ -34,12 +34,17 @@
 //!
 //! The design and its reasoning are `doc/Plugins.md` in the engine repository.
 
+pub mod export;
 pub mod frame;
+pub mod log_sink;
+pub mod manifest;
 pub mod method;
+pub mod plugin;
 pub mod record;
 pub mod status;
 
 pub use frame::{StepReplyHeader, StepRequestHeader};
+pub use manifest::Manifest;
 pub use method::Method;
 pub use record::{AbiError, NtAction, NtCandle, NtHolding, NtOrderView};
 pub use status::Status;
