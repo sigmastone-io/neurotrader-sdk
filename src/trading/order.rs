@@ -71,6 +71,31 @@ pub struct Order {
 
     /// Fill information for the order.
     fills: Vec<Fill>,
+
+    /// What this order's executions add up to, when the executions themselves are not available.
+    ///
+    /// Only ever set on an order rebuilt by [`restore`](Self::restore) — see the reasoning there.
+    /// `None` on every order the broker itself is working, which is the common case and where
+    /// `fills` is the truth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    totals: Option<FillTotals>,
+}
+
+/// What a set of executions adds up to: enough to answer every question about an order's progress
+/// without the executions themselves.
+///
+/// These are exactly the three numbers [`Order`]'s accessors fold the fills down to, which is why
+/// they are what crosses a plugin boundary in place of a variable-length fill list.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct FillTotals {
+    /// How much of the requested quantity has traded.
+    pub quantity: f64,
+
+    /// What that traded for, before fees.
+    pub notional: f64,
+
+    /// Everything the order has paid in fees.
+    pub fees: f64,
 }
 
 impl Order {
@@ -142,6 +167,13 @@ impl Order {
     }
 
     /// Executions recorded against this order, in the order they happened.
+    ///
+    /// **Empty on an order rebuilt by [`restore`](Self::restore)**, which is what an algorithm
+    /// running as a plugin is handed. The individual executions do not cross that boundary; what
+    /// crosses is what they add up to, and the accessors below answer from that instead. An empty
+    /// list beside a non-zero [`filled_quantity`](Self::filled_quantity) therefore means "the
+    /// executions are not available here", never "nothing traded" — which is why this is the one
+    /// accessor a strategy meant to run as a plugin should not reach for.
     pub fn fills(&self) -> &[Fill] {
         &self.fills
     }
@@ -162,12 +194,18 @@ impl Order {
     /// [`average_fill_price`](Self::average_fill_price) is one divided by the other, and the pair
     /// is what an order's executions reduce to for anyone who does not need the fills themselves.
     pub fn filled_notional(&self) -> f64 {
-        self.fills.iter().map(Fill::notional).sum()
+        match &self.totals {
+            Some(totals) => totals.notional,
+            None => self.fills.iter().map(Fill::notional).sum(),
+        }
     }
 
     /// How much of the requested quantity has actually traded.
     pub fn filled_quantity(&self) -> f64 {
-        self.fills.iter().map(|fill| fill.quantity).sum()
+        match &self.totals {
+            Some(totals) => totals.quantity,
+            None => self.fills.iter().map(|fill| fill.quantity).sum(),
+        }
     }
 
     /// The quantity still to trade.
@@ -181,13 +219,16 @@ impl Order {
         if quantity <= 0.0 {
             return None;
         }
-        Some(self.fills.iter().map(|fill| fill.notional()).sum::<f64>() / quantity)
+        Some(self.filled_notional() / quantity)
     }
 
     /// Everything this order paid in fees. Denominated in the fee asset of its fills, which the
     /// simulator always quotes in one currency per order.
     pub fn total_fees(&self) -> f64 {
-        self.fills.iter().map(|fill| fill.fee).sum()
+        match &self.totals {
+            Some(totals) => totals.fees,
+            None => self.fills.iter().map(|fill| fill.fee).sum(),
+        }
     }
 
     /// Cancel the order
@@ -242,6 +283,7 @@ impl Order {
             created_at: now,
             updated_at: now,
             fills: vec![],
+            totals: None,
         };
         // Update current order to link to the new market order
         self.dependent_orders.push(new_id);
@@ -266,6 +308,7 @@ impl Order {
             created_at: now,
             updated_at: now,
             fills: vec![],
+            totals: None,
         };
         self.dependent_orders.push(new_id);
         self.updated_at = now;
@@ -321,6 +364,58 @@ impl Order {
             created_at: now,
             updated_at: now,
             fills: vec![],
+            totals: None,
+        }
+    }
+
+    /// Rebuilds an order that already exists somewhere else, keeping the identity it already has.
+    ///
+    /// This is not a way to place an order — every other constructor here mints a fresh
+    /// [`OrderId`], which is what makes it impossible to accidentally submit two orders claiming to
+    /// be the same one. This one deliberately takes the id, because it is not creating anything: it
+    /// is putting back an order the broker is already working, on the far side of a boundary the
+    /// order itself could not cross.
+    ///
+    /// That boundary is the plugin ABI. An algorithm is handed its open orders every candle, and
+    /// `Order` has two variable-length fields, so a fixed record carries what the executions add up
+    /// to rather than the executions themselves. `totals` is that reduction and is what
+    /// [`filled_quantity`](Self::filled_quantity), [`filled_notional`](Self::filled_notional),
+    /// [`total_fees`](Self::total_fees) and [`average_fill_price`](Self::average_fill_price) answer
+    /// from — every question about the order's progress except which individual trades made it up.
+    ///
+    /// [`fills`](Self::fills) is therefore empty on the result, and `dependent_orders` likewise: the
+    /// dependents are the broker's own bookkeeping, and [`parent`](Self::parent) and
+    /// [`oco_group`](Self::oco_group) are the links a strategy actually reads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore(
+        id: OrderId,
+        parent_id: Option<OrderId>,
+        oco_group: Option<OcoGroupId>,
+        ticker: TickerId,
+        side: OrderSide,
+        order_type: OrderType,
+        quantity: f64,
+        status: OrderStatus,
+        time_in_force: TimeInForce,
+        created_at: DateTime<Utc>,
+        updated_at: DateTime<Utc>,
+        totals: FillTotals,
+    ) -> Self {
+        Self {
+            id,
+            parent_id,
+            dependent_orders: vec![],
+            oco_group,
+            ticker,
+            side,
+            order_type,
+            quantity,
+            status,
+            time_in_force,
+            created_at,
+            updated_at,
+            fills: vec![],
+            totals: Some(totals),
         }
     }
 }

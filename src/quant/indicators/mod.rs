@@ -10,12 +10,11 @@
 //! The pieces, in the order they are used:
 //!
 //! * [`Declaration`] — the document an algorithm returns, and what it means.
-//! * [`Kind`] — the registry of indicators this build can construct, what each of them
-//!   [produces](Output), and the check a declaration is validated against before a run starts.
-//! * [`Instrument`] — one built indicator, dispatched by enum because the [`Indicator`] trait is
-//!   generic and so cannot be held behind a trait object.
-//! * [`IndicatorSet`] — the declared indicators, resolved against the algorithm's real tickers, fed
-//!   every candle, and read by the strategy body and by the run's output.
+//! * [`Kind`] — the registry of indicators this build can construct, what each of them [produces](Output), and the check a declaration is validated
+//!   against before a run starts.
+//! * [`Instrument`] — one built indicator, dispatched by enum because the [`Indicator`] trait is generic and so cannot be held behind a trait object.
+//! * [`IndicatorSet`] — the declared indicators, resolved against the algorithm's real tickers, fed every candle, and read by the strategy body and
+//!   by the run's output.
 //!
 //! One declaration entry is one indicator and not necessarily one series. A kind may produce several
 //! values from a candle — a Bollinger band is an average and two bands, computed together because

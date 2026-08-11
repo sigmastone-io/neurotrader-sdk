@@ -18,7 +18,7 @@ pub mod time_in_force;
 pub use action::Action;
 pub use fill::Fill;
 pub use holding::{Holding, HoldingError};
-pub use order::{OcoGroupId, Order, OrderId};
+pub use order::{FillTotals, OcoGroupId, Order, OrderId};
 pub use order_side::OrderSide;
 pub use order_status::OrderStatus;
 pub use order_type::OrderType;

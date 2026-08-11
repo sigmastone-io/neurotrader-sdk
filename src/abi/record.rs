@@ -32,7 +32,7 @@ use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 use crate::quant::{OHLC, Timestamp};
-use crate::trading::{Action, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce};
+use crate::trading::{Action, FillTotals, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce};
 
 /// Why a record could not be read as the value it claims to be.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -418,6 +418,32 @@ impl NtOrderView {
     /// Quantity-weighted average price of everything that traded, or `None` if nothing did.
     pub fn average_fill_price(&self) -> Option<f64> {
         (self.filled_quantity > 0.0).then(|| self.filled_notional / self.filled_quantity)
+    }
+
+    /// The order this view describes, rebuilt with the identity it already has.
+    ///
+    /// What a plugin hands its algorithm: a strategy is written against [`Order`] and should not
+    /// learn that it is running behind an ABI. The executions are gone and their totals are in their
+    /// place — see [`Order::restore`] for why that is the honest reduction rather than a loss.
+    pub fn order(&self) -> Result<Order, AbiError> {
+        Ok(Order::restore(
+            self.order_id(),
+            self.parent_id(),
+            self.oco(),
+            self.ticker_id(),
+            self.side()?,
+            self.order_type()?,
+            self.quantity,
+            self.status()?,
+            self.time_in_force()?,
+            time(self.created_us)?,
+            time(self.updated_us)?,
+            FillTotals {
+                quantity: self.filled_quantity,
+                notional: self.filled_notional,
+                fees: self.fees,
+            },
+        ))
     }
 }
 
