@@ -1,0 +1,59 @@
+//! The plugin boundary: the layouts and tags both sides of the waist agree on.
+//!
+//! A plugin is a native dynamic library and the engine is a separate binary, so nothing they
+//! exchange may depend on Rust's unstable ABI. What they exchange instead is defined here, and this
+//! module is deliberately the only place either side may look it up — a host that hand-rolled a
+//! layout would be defining a second, silently divergent contract.
+//!
+//! # Two representations, split by cadence
+//!
+//! [`Method::Step`] runs once per candle per instance, which in a backtest is millions of times, and
+//! everything it carries is a number. It crosses as the fixed [`record`] layouts with no
+//! serialization at all.
+//!
+//! Every other method runs once per run or once per instance, and carries something a fixed layout
+//! cannot describe — an author's parameter object, a saved state whose shape is the algorithm's own
+//! business, a ticker's symbol. Those cross as JSON, which is already what they are in this crate's
+//! types.
+//!
+//! # Nothing is allocated across the waist
+//!
+//! Every call writes into a buffer the host supplies. A call that will not fit writes nothing,
+//! reports the length it needs, and returns [`Status::BufferTooSmall`]; the host grows the buffer and
+//! asks again. There is therefore no plugin allocation for the host to release and no way for the
+//! two allocators to meet.
+//!
+//! # Arrays are keyed or ordered, never neither
+//!
+//! Each record in an array carries the UUID it belongs to, *and* the order of every array is part of
+//! the contract — see [`record`] for which array is sorted and which keeps the order it was built
+//! in. A host must never hand across the iteration order of a `HashMap`: a plugin that merely sums
+//! in array order would then produce different results run to run, since floating point addition is
+//! not associative, and the run would stop being reproducible with nothing in the strategy being
+//! wrong.
+//!
+//! The design and its reasoning are `doc/Plugins.md` in the engine repository.
+
+pub mod export;
+pub mod frame;
+pub mod log_sink;
+pub mod manifest;
+pub mod method;
+pub mod plugin;
+pub mod record;
+pub mod status;
+
+pub use frame::{StepReplyHeader, StepRequestHeader};
+pub use manifest::Manifest;
+pub use method::Method;
+pub use record::{AbiError, NtAction, NtCandle, NtHolding, NtOrderView};
+pub use status::Status;
+
+/// The version of the waist itself: the symbol set, the method tags, and the record layouts.
+///
+/// The host reads this through `nt_abi_version` before it trusts anything else in the library, and
+/// refuses a mismatch outright. It is bumped whenever a record grows a field that its `reserved`
+/// tail cannot absorb, whenever a method's payload changes shape, and whenever a symbol is added or
+/// removed — that is, whenever a plugin built against an older SDK would be misread rather than
+/// merely limited.
+pub const ABI_VERSION: u32 = 1;

@@ -10,6 +10,7 @@ pub mod definition;
 
 pub use adapter::Adapter;
 pub use adapter::AlgorithmError;
+pub use adapter::InstanceState;
 pub use category::Category;
 pub use definition::AlgorithmId;
 pub use definition::Definition;

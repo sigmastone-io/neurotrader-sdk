@@ -15,12 +15,10 @@ use crate::quant::{OHLC, indicators::indicator::Indicator};
 ///
 /// Two boundaries worth writing down:
 ///
-/// * The first value lands on candle `period` — one candle later than a moving average of the same
-///   length, because the input is *changes* and `n + 1` closes make `n` of them. Until then the
-///   answer is `NaN`, never `0.0`, which on this scale would read as a maximally oversold market.
-/// * A window with no movement at all has no strength either way. TA-Lib reports `0.0` there rather
-///   than the 50 a midpoint reading would suggest, and this follows it: agreeing with the reference
-///   everywhere except its edge cases is not agreeing with it.
+/// * The first value lands on candle `period` — one candle later than a moving average of the same length, because the input is *changes* and `n + 1`
+///   closes make `n` of them. Until then the answer is `NaN`, never `0.0`, which on this scale would read as a maximally oversold market.
+/// * A window with no movement at all has no strength either way. TA-Lib reports `0.0` there rather than the 50 a midpoint reading would suggest, and
+///   this follows it: agreeing with the reference everywhere except its edge cases is not agreeing with it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RSI {
     pub period: usize,

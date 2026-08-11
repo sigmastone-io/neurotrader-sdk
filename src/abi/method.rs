@@ -1,0 +1,77 @@
+//! Which method a call is asking for.
+
+/// The methods `nt_instance_call` dispatches over.
+///
+/// A tag rather than one export per method, for two reasons: a later method costs no new symbol and
+/// therefore no ABI break for a plugin that does not implement it (the answer is
+/// [`Status::UnknownMethod`](super::Status::UnknownMethod)), and the tag is the same tag a message
+/// would carry over a socket the day an out-of-process algorithm exists.
+///
+/// These are exactly the methods an algorithm *implements*.
+/// [`initialize`](crate::quant::algorithm::Adapter::initialize) and
+/// [`run`](crate::quant::algorithm::Adapter::run) are absent because they are provided and stay on
+/// the plugin's side of the wall — what they do is build the declared indicators and feed them the
+/// candle, which is plumbing the plugin already owns. `definition` is absent because the manifest
+/// carries it.
+///
+/// Values are frozen. Renaming a variant is free; renumbering one is an ABI break.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Method {
+    /// In: the tickers, as JSON. Out: nothing, or a refusal message.
+    Validate = 1,
+
+    /// In: the tickers, as JSON. Out: the ordered series names this instance will emit, as a JSON
+    /// array of strings.
+    ///
+    /// The reply is what makes the one positional array of `Step` safe. Indicator values arrive as a
+    /// bare `f64` array in declaration order, and a host that merely assumed that order would record
+    /// one series under another's name and never fail; instead it compares this list against the one
+    /// it derives from the declaration itself, once, before the first candle.
+    Setup = 2,
+
+    /// In: [`StepRequestHeader`](super::StepRequestHeader) and its arrays. Out:
+    /// [`StepReplyHeader`](super::StepReplyHeader) and its arrays. The only method that does not
+    /// speak JSON, and the only one that runs more than a handful of times.
+    Step = 3,
+
+    /// In: nothing. Out: the instance's parameters as JSON, or an empty payload for an algorithm
+    /// that has none.
+    Parameters = 4,
+
+    /// In: nothing. Out: the instance's indicator declaration as a JSON document, or an empty
+    /// payload for an algorithm that declares none.
+    Indicators = 5,
+
+    /// In: nothing. Out: the `{algorithm, indicators}` envelope as JSON, or an empty payload.
+    ///
+    /// The whole envelope, not the algorithm's half: a plugin's indicators live on the plugin's
+    /// side, so the plugin is what fills the second half in. See
+    /// [`Adapter::capture`](crate::quant::algorithm::Adapter::capture).
+    StoreState = 6,
+
+    /// In: the envelope `StoreState` produced. Out: nothing, or a refusal message.
+    RestoreState = 7,
+}
+
+impl Method {
+    /// The tag as it crosses the waist.
+    pub const fn as_raw(self) -> u32 {
+        self as u32
+    }
+
+    /// Reads a tag back, or `None` for one this build has no name for — which is
+    /// [`Status::UnknownMethod`](super::Status::UnknownMethod) and not a fault.
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Method::Validate),
+            2 => Some(Method::Setup),
+            3 => Some(Method::Step),
+            4 => Some(Method::Parameters),
+            5 => Some(Method::Indicators),
+            6 => Some(Method::StoreState),
+            7 => Some(Method::RestoreState),
+            _ => None,
+        }
+    }
+}
