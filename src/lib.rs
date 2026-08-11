@@ -6,13 +6,11 @@
 //!
 //! # The shape of an algorithm
 //!
-//! * [`validate`](quant::algorithm::Adapter::validate) — refuse a configuration this strategy
-//!   cannot trade, before a run starts.
+//! * [`validate`](quant::algorithm::Adapter::validate) — refuse a configuration this strategy cannot trade, before a run starts.
 //! * [`setup`](quant::algorithm::Adapter::setup) — resolve tickers and indicator handles.
 //! * [`step`](quant::algorithm::Adapter::step) — one candle set in, the actions it wants out.
-//! * [`store_state`](quant::algorithm::Adapter::store_state) /
-//!   [`restore_state`](quant::algorithm::Adapter::restore_state) — what only the algorithm knows,
-//!   for a run that is paused and resumed.
+//! * [`store_state`](quant::algorithm::Adapter::store_state) / [`restore_state`](quant::algorithm::Adapter::restore_state) — what only the algorithm
+//!   knows, for a run that is paused and resumed.
 //!
 //! [`initialize`](quant::algorithm::Adapter::initialize) and
 //! [`run`](quant::algorithm::Adapter::run) are *provided* and are what the engine actually calls;
@@ -36,6 +34,7 @@
 //! replayable; one that reaches for `rand::rng()` or the clock makes it not, and nothing at this
 //! boundary can stop it.
 
+pub mod abi;
 pub mod algorithm_instance;
 pub mod determinism;
 pub mod logging;
