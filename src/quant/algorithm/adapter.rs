@@ -1,4 +1,5 @@
 use dyn_clone::DynClone;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -81,6 +82,32 @@ pub trait Adapter: DynClone + Send + Sync {
     /// The same slot, to build into and to update through.
     fn indicator_set_mut(&mut self) -> Option<&mut IndicatorSet> {
         None
+    }
+
+    /// The names of the series this instance produces, in the order
+    /// [`indicator_values`](Self::indicator_values) reports them.
+    ///
+    /// Fixed once [`initialize`](Self::initialize) has run, and therefore for the whole run: it is
+    /// the column layout of the run's indicator file.
+    ///
+    /// This and its sibling are what the host persists, and they exist *instead of* the host reading
+    /// [`indicator_set`](Self::indicator_set) directly. An algorithm across a plugin boundary has an
+    /// [`IndicatorSet`] the host cannot borrow — the values are computed on the algorithm's side and
+    /// arrive as numbers — so a host that reached for the set could only support algorithms compiled
+    /// into it. The default is the right answer for anything holding its own set.
+    fn indicator_columns(&self) -> Vec<String> {
+        self.indicator_set()
+            .map(|set| set.columns().into_iter().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// The current value of each series, in [`indicator_columns`](Self::indicator_columns) order.
+    /// One row of the run's indicator file.
+    ///
+    /// A warm-up value is `NaN` and is reported like any other: the host records the row rather than
+    /// skipping it, because a gap is the honest record that the strategy had no value at that candle.
+    fn indicator_values(&self) -> Vec<f64> {
+        self.indicator_set().map(IndicatorSet::values).unwrap_or_default()
     }
 
     /// The seed this instance's randomness is to be drawn from, supplied once before
@@ -179,10 +206,76 @@ pub trait Adapter: DynClone + Send + Sync {
         let _ = state;
         Ok(())
     }
+
+    /// Everything a paused run has to write down about this instance: what the algorithm keeps, and
+    /// what its declared indicators were holding, in one [`InstanceState`] envelope.
+    ///
+    /// The indicators are captured here rather than by the algorithm because they were built by the
+    /// trait and are fed by the trait, so keeping them across a pause is the trait's business too —
+    /// which is the whole reason [`store_state`](Self::store_state) can be about nothing but what
+    /// only the algorithm knows.
+    ///
+    /// This is what the host calls; `store_state` is what an algorithm implements. Overriding this
+    /// instead is how an algorithm silently loses its indicators across a pause, exactly as with
+    /// [`initialize`](Self::initialize) and [`run`](Self::run). The one legitimate override is a
+    /// wrapper around an algorithm that already produced an envelope of its own — a plugin builds
+    /// this one on its own side of the boundary, since that is the side its indicators are on, and
+    /// the host must pass it through rather than wrap it twice.
+    fn capture(&self) -> Option<Value> {
+        let state = InstanceState {
+            algorithm: self.store_state(),
+            indicators: self.indicator_set().filter(|set| !set.is_empty()).map(IndicatorSet::capture),
+        };
+        if state.algorithm.is_none() && state.indicators.is_none() {
+            return None;
+        }
+        serde_json::to_value(state).ok()
+    }
+
+    /// Puts back what [`capture`](Self::capture) produced, on a run being resumed.
+    ///
+    /// The indicators go back first, for the same reason they are built first: whatever the
+    /// algorithm restores may already depend on them.
+    fn restore(&mut self, state: &Value) -> Result<(), AlgorithmError> {
+        let state: InstanceState = serde_json::from_value(state.clone())
+            .map_err(|error| AlgorithmError::InvalidParameters(self.name().to_owned(), format!("saved state is not readable: {}", error)))?;
+
+        if let Some(saved) = state.indicators.as_ref() {
+            let name = self.name().to_owned();
+            let Some(set) = self.indicator_set_mut() else {
+                return Err(AlgorithmError::ValidationError(format!(
+                    "{}: the saved state holds indicators, but this algorithm declares none.",
+                    name
+                )));
+            };
+            set.restore(saved)?;
+        }
+        if let Some(saved) = state.algorithm.as_ref() {
+            self.restore_state(saved)?;
+        }
+        Ok(())
+    }
 }
 
 // Make Adapter implement Clone
 dyn_clone::clone_trait_object!(Adapter);
+
+/// What one algorithm instance leaves behind when a run is paused.
+///
+/// Two independent halves: what the algorithm chose to keep, whose shape is entirely its own
+/// business, and what its declared indicators were holding, which the trait captured for it. Both
+/// are optional — an algorithm may keep nothing, declare nothing, or neither.
+///
+/// It lives here rather than in the host because both sides of a plugin boundary have to write the
+/// same envelope: the plugin's indicators are on the plugin's side, so it is the plugin that fills
+/// the second half in.
+#[derive(Serialize, Deserialize, Default)]
+pub struct InstanceState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indicators: Option<Value>,
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum AlgorithmError {
