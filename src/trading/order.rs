@@ -146,6 +146,25 @@ impl Order {
         &self.fills
     }
 
+    /// When the order was created.
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    /// When the order last changed state.
+    pub fn updated_at(&self) -> DateTime<Utc> {
+        self.updated_at
+    }
+
+    /// What everything that traded was worth, before fees.
+    ///
+    /// The companion of [`filled_quantity`](Self::filled_quantity):
+    /// [`average_fill_price`](Self::average_fill_price) is one divided by the other, and the pair
+    /// is what an order's executions reduce to for anyone who does not need the fills themselves.
+    pub fn filled_notional(&self) -> f64 {
+        self.fills.iter().map(Fill::notional).sum()
+    }
+
     /// How much of the requested quantity has actually traded.
     pub fn filled_quantity(&self) -> f64 {
         self.fills.iter().map(|fill| fill.quantity).sum()
