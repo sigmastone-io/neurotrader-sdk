@@ -36,6 +36,7 @@
 //! replayable; one that reaches for `rand::rng()` or the clock makes it not, and nothing at this
 //! boundary can stop it.
 
+pub mod abi;
 pub mod algorithm_instance;
 pub mod determinism;
 pub mod logging;
