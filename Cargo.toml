@@ -32,7 +32,7 @@ features = ["serde", "v4", "zerocopy"]
 version = "1.18.1"
 
 [dependencies.neurotrader-market-data]
-branch = "build-time-catalog"
+branch = "dev"
 git = "ssh://git@github.com/soroush/neurotrader-market-data.git"
 
 [dependencies.id-type]
