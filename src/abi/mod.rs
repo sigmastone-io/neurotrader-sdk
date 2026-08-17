@@ -53,7 +53,14 @@ pub use status::Status;
 ///
 /// The host reads this through `nt_abi_version` before it trusts anything else in the library, and
 /// refuses a mismatch outright. It is bumped whenever a record grows a field that its `reserved`
-/// tail cannot absorb, whenever a method's payload changes shape, and whenever a symbol is added or
-/// removed — that is, whenever a plugin built against an older SDK would be misread rather than
-/// merely limited.
-pub const ABI_VERSION: u32 = 1;
+/// tail cannot absorb, whenever a method's payload changes shape, whenever a symbol is added or
+/// removed, and whenever a *guarantee* a plugin was compiled to assume is weakened — that is,
+/// whenever a plugin built against an older SDK would be misread or misbehave rather than merely
+/// be limited.
+///
+/// Version 2 changed no layout: it weakened the `Step` contract. The candle array used to carry one
+/// entry per ticker the instance reads; it now carries the candles that closed at this boundary,
+/// which may be fewer, or none (see `Adapter::step`). A version-1 plugin indexing by an assumed
+/// ticker would misread exactly the runs the change exists for, which is what makes this a bump
+/// rather than a note.
+pub const ABI_VERSION: u32 = 2;
