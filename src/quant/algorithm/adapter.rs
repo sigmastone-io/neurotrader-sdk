@@ -166,6 +166,16 @@ pub trait Adapter: DynClone + Send + Sync {
 
     /// The strategy itself: one candle set in, the actions it wants taken out.
     ///
+    /// **`market_state` may be partial, or empty.** A step is a time boundary rather than a candle:
+    /// the host calls this at every boundary of its schedule with whatever candles closed there,
+    /// and a ticker whose candle did not — a coarser interval mid-period, a gap in the source, a
+    /// quiet or disconnected venue in a live run — is simply absent from the map. An algorithm must
+    /// treat absence as an ordinary state, never index the map by an assumed ticker, and decide for
+    /// itself what a missing price means to its own rule: skipping the step is the usual answer,
+    /// and skipping a *portfolio-wide* action is the safe one, because acting on the tickers that
+    /// are present means acting against stale prices for the ones that are not. Being invoked on an
+    /// empty map is deliberate — it is what lets a time-based rule fire while a feed is down.
+    ///
     /// `open_orders` is the business this instance still has outstanding with the broker: everything
     /// it submitted that has neither traded nor died. It is supplied rather than remembered because
     /// an algorithm knows what it asked for but not what became of it — the broker is the only thing
