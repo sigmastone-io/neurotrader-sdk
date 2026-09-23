@@ -15,7 +15,24 @@ jobs:
     runs-on: [ self-hosted, Linux, X64 ]
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
+
+    # Private git dependencies (neurotrader-market-data, id-type) come over HTTPS with a short-lived
+    # installation token of the CI app, scoped to exactly these repositories and `contents: read`.
+    # Cargo shells out to git (`.cargo/config.toml`), so rewriting the SSH prefix is all it takes.
+    - uses: actions/create-github-app-token@v2
+      id: app-token
+      with:
+        app-id: ${{ vars.CI_APP_ID }}
+        private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+        owner: ametis-io
+        repositories: neurotrader-market-data,id-type
+
+    - name: Fetch our private crates over HTTPS with the app token
+      env:
+        TOKEN: ${{ steps.app-token.outputs.token }}
+      run: git config --global url."https://x-access-token:${TOKEN}@github.com/ametis-io/".insteadOf "ssh://git@github.com/ametis-io/"
+
     - name: Build
       run: cargo build --verbose
     - name: Run tests
