@@ -33,11 +33,11 @@ version = "1.18.1"
 
 [dependencies.neurotrader-market-data]
 branch = "dev"
-git = "ssh://git@github.com/soroush/neurotrader-market-data.git"
+git = "ssh://git@github.com/ametis-io/neurotrader-market-data.git"
 
 [dependencies.id-type]
 branch = "dev"
-git = "ssh://git@github.com/soroush/id-type.git"
+git = "ssh://git@github.com/ametis-io/id-type.git"
 
 [lib]
 crate-type = ["lib"]
