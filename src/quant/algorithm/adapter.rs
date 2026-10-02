@@ -26,12 +26,12 @@ pub trait Adapter: DynClone + Send + Sync {
 
     /// Convenience method to get the algorithm name from its definition
     fn name(&self) -> &str {
-        &self.definition().name.as_str()
+        self.definition().name.as_str()
     }
 
     /// Convenience method to get the algorithm description from its definition
     fn description(&self) -> &str {
-        &self.definition().description.as_str()
+        self.definition().description.as_str()
     }
 
     /// Convenience method to get the algorithm category from its definition

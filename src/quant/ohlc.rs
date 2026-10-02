@@ -17,6 +17,8 @@ pub struct OHLC {
 }
 
 impl OHLC {
+    // One argument per canonical column; a builder would be a second way to spell the same row.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         open_time: Timestamp,
         open: f64,
@@ -109,6 +111,7 @@ impl OHLC {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_timestamp_micros(
         open_time_ms: i64,
         open: f64,

@@ -26,6 +26,10 @@ use serde::{Deserialize, Serialize};
 /// releases its collateral before the replacement asks to freeze it. Were it otherwise, a trailing
 /// stop on a full position would reject its own replacement for insufficient funds every time it
 /// moved. Emit the cancel first.
+// `SubmitOrder` is far larger than the other two. Boxing its `Order` would change every place an
+// action is built or matched, here, in the engine and in every plugin, to save memory on a handful
+// of short-lived values per candle.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
