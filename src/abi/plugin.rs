@@ -157,14 +157,14 @@ pub unsafe fn write_out(payload: &[u8], out: *mut u8, capacity: usize, out_len: 
     Status::Ok.as_raw()
 }
 
-/// Serializes the manifest for the definitions a library publishes. This is the whole body of
-/// `nt_manifest`.
+/// Serializes the manifest for the library `name`, publishing these definitions. This is the whole
+/// body of `nt_manifest`.
 ///
 /// # Safety
 ///
 /// As [`write_out`].
-pub unsafe fn manifest(algorithms: Vec<Definition>, out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
-    guard(|| match serde_json::to_vec(&Manifest::new(algorithms)) {
+pub unsafe fn manifest(name: &str, algorithms: Vec<Definition>, out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
+    guard(|| match serde_json::to_vec(&Manifest::new(name, algorithms)) {
         Ok(json) => unsafe { write_out(&json, out, capacity, out_len) },
         Err(_) => Status::Internal.as_raw(),
     })

@@ -42,10 +42,12 @@ static SINK: OnceLock<NtLogFn> = OnceLock::new();
 /// Installs the host's sink as this library's subscriber. This is the whole body of
 /// `nt_set_log_sink`.
 ///
-/// Once only, for the life of the process — which matches the host, since a library is loaded at
-/// startup and never unloaded. A second call is [`Status::Internal`] rather than a silent
-/// replacement: two hosts in one process is not a situation this design has, so a second call means
-/// something has gone wrong rather than that a swap was wanted.
+/// Once only, for the life of this loaded copy of the library. That matches the host: it installs
+/// the sink right after loading, and a library it loads again after an unload is a fresh copy with
+/// a fresh `SINK`, since every file it opens is a path the process has not opened before. A second
+/// call is [`Status::Internal`] rather than a silent replacement: two hosts in one process is not a
+/// situation this design has, so a second call means something has gone wrong rather than that a
+/// swap was wanted.
 pub fn install(sink: NtLogFn) -> i32 {
     if SINK.set(sink).is_err() {
         return Status::Internal.as_raw();

@@ -20,11 +20,29 @@
 /// [`AlgorithmId`](crate::quant::algorithm::AlgorithmId) — the author-chosen, durable name — rather
 /// than by a position in that list, so reordering this invocation changes nothing.
 ///
+/// # The library's name
+///
+/// The manifest also carries the library's own name, read from `CARGO_PKG_NAME` where this macro
+/// is expanded: the plugin's package name. The host files the library under that name and refuses
+/// a second one with the same name unless told to replace it, so renaming the package is what
+/// makes a plugin a different plugin to the host, and rebuilding it under the same name is what
+/// makes it an update.
+///
 /// # What it does that is not obvious
 ///
 /// Every generated symbol runs its body inside the unwind barrier, because unwinding across
 /// `extern "C"` is undefined behaviour. A plugin built with `panic = "abort"` has nothing to catch
 /// and will take the engine down with it; nothing here can detect that, so do not set it.
+///
+/// # What the library must not do
+///
+/// The host may unload a library while the engine runs: when the author uploads a new build, asks
+/// for a reload, or removes it. It does so only once no instance of it is alive, so nothing the
+/// host handed out can dangle. What the host cannot see is anything the library started on its own.
+/// **A plugin must not spawn threads, register timers, or install hooks that outlive the call that
+/// created them**: code that is still scheduled when the library is unmapped faults, and nothing in
+/// this macro or in the manifest can detect that it was started. Everything an algorithm needs runs
+/// inside the methods the host calls, on the host's thread, for the duration of the call.
 ///
 /// The crate must be built as a `cdylib`:
 ///
@@ -42,7 +60,10 @@ macro_rules! export_algorithms {
             $crate::abi::ABI_VERSION
         }
 
-        /// Every algorithm this library publishes, as one JSON document.
+        /// This library's name and every algorithm it publishes, as one JSON document.
+        ///
+        /// The name is the package name of the crate this macro is expanded in, which is the
+        /// plugin's own `Cargo.toml` because the macro is invoked at its crate root.
         ///
         /// # Safety
         ///
@@ -50,7 +71,7 @@ macro_rules! export_algorithms {
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn nt_manifest(out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
             let algorithms = ::std::vec![$(<$algorithm>::definition()),+];
-            unsafe { $crate::abi::plugin::manifest(algorithms, out, capacity, out_len) }
+            unsafe { $crate::abi::plugin::manifest(::core::env!("CARGO_PKG_NAME"), algorithms, out, capacity, out_len) }
         }
 
         /// Constructs one instance of the algorithm `id` names.
@@ -129,8 +150,8 @@ macro_rules! export_algorithms {
         ///
         /// # Safety
         ///
-        /// `sink` must be callable for the life of the process, which it is: a library is loaded at
-        /// startup and never unloaded.
+        /// `sink` must be callable for as long as this library is loaded. It is: the sink is host
+        /// code, and the host outlives every library it loads.
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn nt_set_log_sink(sink: $crate::abi::log_sink::NtLogFn) -> i32 {
             $crate::abi::log_sink::install(sink)

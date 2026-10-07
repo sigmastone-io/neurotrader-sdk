@@ -18,6 +18,21 @@ use crate::quant::algorithm::Definition;
 /// parsing an array does not already give.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Manifest {
+    /// The library's own name: the plugin's Cargo package name, as `export_algorithms!` reads it from
+    /// `CARGO_PKG_NAME` at the author's crate root.
+    ///
+    /// This names the *library*, where [`AlgorithmId`](crate::quant::algorithm::AlgorithmId) names
+    /// each algorithm in it. The host keeps one directory per library under its storage and refuses a
+    /// second upload under a name it already holds, so the name is what an author collides on and
+    /// what they are asked to override. It is a package name rather than a file name because a file
+    /// is renamed by anyone who copies it, and because the file stem differs per platform
+    /// (`libfoo.so`, `foo.dll`) for the one library.
+    ///
+    /// Absent from manifests written before this field existed, so a host reading one of those sees
+    /// the empty string and falls back to the file stem.
+    #[serde(default)]
+    pub name: String,
+
     /// The waist this library was built against. The host has already read this through
     /// `nt_abi_version` and refused a mismatch; it is repeated here so that a manifest captured to a
     /// file is self-describing.
@@ -36,10 +51,11 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// The manifest for a library publishing these definitions, stamped with the versions this SDK
-    /// build carries.
-    pub fn new(algorithms: Vec<Definition>) -> Self {
+    /// The manifest for the library `name` publishing these definitions, stamped with the versions
+    /// this SDK build carries.
+    pub fn new(name: impl Into<String>, algorithms: Vec<Definition>) -> Self {
         Self {
+            name: name.into(),
             abi_version: super::ABI_VERSION,
             sdk_version: env!("CARGO_PKG_VERSION").to_owned(),
             algorithms,
