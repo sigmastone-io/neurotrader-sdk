@@ -110,6 +110,54 @@ pub trait Adapter: DynClone + Send + Sync {
         self.indicator_set().map(IndicatorSet::values).unwrap_or_default()
     }
 
+    /// Feeds one boundary of history to the declared indicators without running the strategy.
+    ///
+    /// What a live run's warm-up calls, candle set by candle set, before the first live `step`: the
+    /// indicators see a continuous series, the strategy sees none of it. The default feeds the set
+    /// this instance holds, exactly as [`run`](Self::run) does before handing over, and is the right
+    /// answer for anything holding its own set. A wrapper around other algorithms forwards it to
+    /// each of them with the candles each reads; an algorithm whose set the host cannot reach leaves
+    /// it alone and says so through [`cannot_warm`](Self::cannot_warm).
+    fn warm(&mut self, market_state: &HashMap<TickerId, OHLC>) {
+        if let Some(set) = self.indicator_set_mut() {
+            set.update(market_state);
+        }
+    }
+
+    /// The declared indicators alone, as they stand — what a warm-up takes before feeding history so
+    /// that a wider pass can start from the same fresh set.
+    ///
+    /// `None` means there is nothing the host can prime: no indicators declared, or a set it cannot
+    /// reach. It is the indicators and never the strategy's own state, which is why this is not
+    /// [`capture`](Self::capture): a reset between warm-up passes must not touch what the strategy
+    /// keeps.
+    fn capture_indicators(&self) -> Option<Value> {
+        self.indicator_set().filter(|set| !set.is_empty()).map(IndicatorSet::capture)
+    }
+
+    /// Puts the declared indicators back to what [`capture_indicators`](Self::capture_indicators)
+    /// produced.
+    fn restore_indicators(&mut self, state: &Value) -> Result<(), AlgorithmError> {
+        let name = self.name().to_owned();
+        match self.indicator_set_mut() {
+            Some(set) => set.restore(state).map_err(Into::into),
+            None => Err(AlgorithmError::ValidationError(format!(
+                "{}: there are no indicators here to restore",
+                name
+            ))),
+        }
+    }
+
+    /// Why the host cannot prime this instance's indicators, when it cannot.
+    ///
+    /// `None` when it can, and when there is nothing to prime. An algorithm that computes its
+    /// indicators somewhere the host cannot feed — across a plugin boundary — answers with the
+    /// reason, so that a run can report that it starts cold rather than discovering it on the first
+    /// `step`. A wrapper answers for the children it cannot warm, naming each.
+    fn cannot_warm(&self) -> Option<String> {
+        None
+    }
+
     /// The seed this instance's randomness is to be drawn from, supplied once before
     /// [`initialize`](Self::initialize).
     ///
