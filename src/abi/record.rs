@@ -19,6 +19,7 @@
 //! | [`NtCandle`] | sorted ascending by ticker UUID |
 //! | [`NtOrderView`] | the broker's own queue order, oldest first — **not** sorted |
 //! | [`NtAction`] | the order the algorithm emitted them in — **never** reordered |
+//! | [`NtFill`] | sorted ascending by order UUID, then by time |
 //!
 //! The first two are sorted because the host holds them in a `HashMap`, and handing an iteration
 //! order across would make a plugin that merely sums in array order produce different results run to
@@ -32,7 +33,7 @@ use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 use crate::quant::{OHLC, Timestamp};
-use crate::trading::{Action, FillTotals, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce};
+use crate::trading::{Action, Fill, FillReport, FillTotals, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce};
 
 /// Why a record could not be read as the value it claims to be.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -451,6 +452,68 @@ impl NtOrderView {
 ///
 /// An order *request* rather than an [`Order`]: a newly submitted order has no fills, no dependents
 /// and no parent. `order_id` is the id being addressed, for a cancel or a close, and is
+/// One execution the broker made against an order of this instance's. 120 bytes.
+///
+/// The record form of [`FillReport`]: the order it was against, the parent that order was minted
+/// from when the broker minted it, the ticker and side, and the fill itself. Carried by
+/// [`Method::Fills`](super::Method::Fills), which the host sends before a `Step` that has any.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct NtFill {
+    pub order: [u8; 16],
+    /// [`NO_ID`] for an order the algorithm placed itself.
+    pub parent: [u8; 16],
+    pub ticker: [u8; 16],
+    pub fee_asset: [u8; 16],
+    pub price: f64,
+    pub quantity: f64,
+    pub fee: f64,
+    pub time_us: i64,
+    pub side: u8,
+    pub _pad: [u8; 7],
+    pub reserved: [u64; 2],
+}
+
+const _: () = assert!(size_of::<NtFill>() == 120);
+
+impl NtFill {
+    pub fn new(report: &FillReport) -> Self {
+        Self {
+            order: bytes(&report.order),
+            parent: report.parent.as_ref().map(|id| bytes(id)).unwrap_or(NO_ID),
+            ticker: bytes(&report.ticker),
+            fee_asset: bytes(&report.fill.fee_asset),
+            price: report.fill.price,
+            quantity: report.fill.quantity,
+            fee: report.fill.fee,
+            time_us: micros(report.fill.timestamp),
+            side: side_tag(&report.side),
+            _pad: [0; 7],
+            reserved: [0; 2],
+        }
+    }
+
+    pub fn order_id(&self) -> OrderId {
+        OrderId::from(Uuid::from_bytes(self.order))
+    }
+
+    pub fn report(&self) -> Result<FillReport, AbiError> {
+        Ok(FillReport {
+            order: self.order_id(),
+            parent: (self.parent != NO_ID).then(|| OrderId::from(Uuid::from_bytes(self.parent))),
+            ticker: TickerId::from(Uuid::from_bytes(self.ticker)),
+            side: read_side(self.side)?,
+            fill: Fill {
+                price: self.price,
+                quantity: self.quantity,
+                fee: self.fee,
+                fee_asset: AssetId::from(Uuid::from_bytes(self.fee_asset)),
+                timestamp: time(self.time_us)?,
+            },
+        })
+    }
+}
+
 /// [`NO_ID`] for a submit — **the host mints the id**, exactly as a real broker does, and the
 /// algorithm learns it from the next candle's open orders.
 ///

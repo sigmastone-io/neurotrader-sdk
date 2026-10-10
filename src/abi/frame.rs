@@ -14,7 +14,7 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 
-use crate::abi::record::{AbiError, NtAction, NtCandle, NtHolding, NtOrderView};
+use crate::abi::record::{AbiError, NtAction, NtCandle, NtFill, NtHolding, NtOrderView};
 
 /// The alignment every `Step` buffer must satisfy.
 pub const BUFFER_ALIGN: usize = 8;
@@ -61,6 +61,58 @@ impl StepReplyHeader {
     pub const fn encoded_len(&self) -> usize {
         size_of::<Self>() + self.action_count as usize * size_of::<NtAction>() + self.indicator_count as usize * size_of::<f64>()
     }
+}
+
+/// What the host sends with [`Method::Fills`](super::Method::Fills): how many records follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)]
+pub struct FillsHeader {
+    pub fill_count: u32,
+    pub _pad: [u32; 3],
+}
+
+const _: () = assert!(size_of::<FillsHeader>() == 16);
+
+impl FillsHeader {
+    /// How many bytes a payload with this count occupies.
+    pub const fn encoded_len(&self) -> usize {
+        size_of::<Self>() + self.fill_count as usize * size_of::<NtFill>()
+    }
+}
+
+/// The bytes one `Fills` payload occupies, for the given count.
+pub const fn fills_len(fills: usize) -> usize {
+    size_of::<FillsHeader>() + fills * size_of::<NtFill>()
+}
+
+/// Writes a `Fills` payload into `out`, which must be at least [`fills_len`] bytes and 8-aligned.
+///
+/// The records must already be sorted by order id, then by time — the host's half of the contract,
+/// for the reason the `Step` arrays are sorted.
+pub fn encode_fills(fills: &[NtFill], out: &mut [u8]) -> Result<usize, AbiError> {
+    let header = FillsHeader {
+        fill_count: fills.len() as u32,
+        _pad: [0; 3],
+    };
+    let needed = header.encoded_len();
+    check(out, needed)?;
+    let at = write_one(out, 0, &header);
+    Ok(write_all(out, at, fills))
+}
+
+/// Reads a `Fills` payload back, borrowing the records in place.
+pub fn decode_fills(input: &[u8]) -> Result<&[NtFill], AbiError> {
+    check(input, size_of::<FillsHeader>())?;
+    let header: FillsHeader = read_one(input, 0);
+    let needed = header.encoded_len();
+    if input.len() < needed {
+        return Err(AbiError::LengthMismatch {
+            expected: needed,
+            actual: input.len(),
+        });
+    }
+    let mut at = size_of::<FillsHeader>();
+    Ok(read_all::<NtFill>(input, &mut at, header.fill_count as usize))
 }
 
 /// The bytes one `Step` request occupies, for the given counts.

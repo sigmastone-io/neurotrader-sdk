@@ -31,6 +31,7 @@ struct Toy {
     seed: u64,
     holdings_seen: usize,
     orders_seen: usize,
+    fills_seen: usize,
 }
 
 impl Toy {
@@ -98,8 +99,12 @@ impl Adapter for Toy {
         }]
     }
 
+    fn fills(&mut self, fills: &[neurotrader_sdk::trading::FillReport]) {
+        self.fills_seen += fills.len();
+    }
+
     fn store_state(&self) -> Option<Value> {
-        Some(json!({ "seen": self.seen, "seed": self.seed }))
+        Some(json!({ "seen": self.seen, "seed": self.seed, "fills": self.fills_seen }))
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), AlgorithmError> {
@@ -402,4 +407,46 @@ fn freeing_the_same_handle_twice_is_refused_the_second_time() {
 
     assert_eq!(unsafe { nt_instance_free(handle) }, Status::Ok.as_raw());
     assert_eq!(unsafe { nt_instance_free(handle) }, Status::InvalidHandle.as_raw());
+}
+
+/// `Fills` is the second method that speaks records: the host sends the executions since the last
+/// step, the algorithm takes them through its provided `fills`, and nothing comes back. A tag this
+/// build has no name for is `UnknownMethod`, which is what a plugin built before `Fills` answers.
+#[test]
+fn fills_reach_the_algorithm_and_an_unknown_tag_is_refused_by_name() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+    assert_eq!(call(handle, Method::Setup, &ticker_json()).0, Status::Ok.as_raw());
+
+    let report = neurotrader_sdk::trading::FillReport {
+        order: neurotrader_sdk::trading::OrderId::new(),
+        parent: None,
+        ticker: TickerId::from(Uuid::from_u128(42)),
+        side: OrderSide::Buy,
+        fill: neurotrader_sdk::trading::Fill {
+            price: 100.0,
+            quantity: 1.0,
+            fee: 0.1,
+            fee_asset: AssetId::from(Uuid::from_u128(7)),
+            timestamp: chrono::Utc::now(),
+        },
+    };
+    let records = [neurotrader_sdk::abi::NtFill::new(&report), neurotrader_sdk::abi::NtFill::new(&report)];
+    let mut payload = frame::AlignedBuffer::with_capacity(frame::fills_len(2));
+    let written = frame::encode_fills(&records, payload.as_mut_slice()).expect("sized for two");
+
+    let (status, reply) = call(handle, Method::Fills, &payload.as_slice()[..written]);
+    assert_eq!(status, Status::Ok.as_raw());
+    assert!(reply.is_empty(), "nothing comes back from a fills delivery");
+
+    let (status, state) = call(handle, Method::StoreState, &[]);
+    assert_eq!(status, Status::Ok.as_raw());
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    assert_eq!(state["algorithm"]["fills"], json!(2), "both reports reached the algorithm: {state}");
+
+    // A payload that is not a fills frame is refused as input, not acted on.
+    assert_eq!(call(handle, Method::Fills, &[1, 2, 3]).0, Status::InvalidInput.as_raw());
+    // And a tag from a later SDK is unknown, not undefined.
+    assert_eq!(call_raw(handle, 9, &[]).0, Status::UnknownMethod.as_raw());
+
+    unsafe { nt_instance_free(handle) };
 }

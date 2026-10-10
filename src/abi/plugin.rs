@@ -234,6 +234,7 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
 
         match method {
             Method::Step => unsafe { step(instance, payload, out, capacity, out_len) },
+            Method::Fills => unsafe { fills(instance, payload, out, capacity, out_len) },
             Method::Validate => match tickers(payload) {
                 Ok(tickers) => match instance.adapter.validate(tickers) {
                     Ok(()) => unsafe { write_out(&[], out, capacity, out_len) },
@@ -307,6 +308,28 @@ unsafe fn write_json(value: Option<&Value>, out: *mut u8, capacity: usize, out_l
         Ok(json) => unsafe { write_out(&json, out, capacity, out_len) },
         Err(_) => Status::Internal.as_raw(),
     }
+}
+
+/// The executions since the last step, decoded in place and handed to the algorithm. Nothing comes
+/// back: the reply is empty, and a strategy with no interest has inherited the no-op.
+///
+/// # Safety
+///
+/// As [`call`].
+unsafe fn fills(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
+    let records = match frame::decode_fills(payload) {
+        Ok(records) => records,
+        Err(_) => return Status::InvalidInput.as_raw(),
+    };
+    let mut reports = Vec::with_capacity(records.len());
+    for record in records {
+        match record.report() {
+            Ok(report) => reports.push(report),
+            Err(_) => return Status::InvalidInput.as_raw(),
+        }
+    }
+    instance.adapter.fills(&reports);
+    unsafe { write_out(&[], out, capacity, out_len) }
 }
 
 /// The hot path: decode the arrays in place, refill the scratch, run one candle, encode the reply.

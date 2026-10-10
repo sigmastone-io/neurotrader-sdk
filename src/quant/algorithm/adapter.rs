@@ -8,7 +8,7 @@ use neurotrader_market_data::{AssetId, Ticker, TickerId};
 use crate::quant::OHLC;
 use crate::quant::algorithm::{AlgorithmId, Category, Definition};
 use crate::quant::indicators::IndicatorSet;
-use crate::trading::{Action, Holding, Order};
+use crate::trading::{Action, FillReport, Holding, Order};
 
 /// Trait defining the interface for trading algorithms.
 ///
@@ -210,6 +210,24 @@ pub trait Adapter: DynClone + Send + Sync {
             set.update(market_state);
         }
         self.step(holdings, open_orders, market_state)
+    }
+
+    /// What the broker executed against this instance's orders since its last step.
+    ///
+    /// Called by the host **before** [`run`](Self::run) on a step with fills to report, and not at
+    /// all on a step without. The fills are the ones the broker made while working the candle that
+    /// just closed, so they land on the first step whose holdings already reflect them, and never on
+    /// the step that asked for the order — a market order emitted on candle `t` fills against
+    /// `t+1` and is reported on the step for `t+1`, with `t+1`'s candle. Sorted by order id, then by
+    /// time, so that a strategy iterating them is reproducible.
+    ///
+    /// Optional to implement, and most strategies have no need: [`run`](Self::run) already supplies
+    /// what is still open, and what is no longer open was filled or died, which the holdings say.
+    /// It exists for the strategy that has to know *which* order a movement belongs to — one that
+    /// works several orders on one ticker at once, or hosts other strategies and must hand each its
+    /// own executions.
+    fn fills(&mut self, fills: &[FillReport]) {
+        let _ = fills;
     }
 
     /// The strategy itself: one candle set in, the actions it wants taken out.

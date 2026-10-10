@@ -52,6 +52,14 @@ pub enum Method {
 
     /// In: the envelope `StoreState` produced. Out: nothing, or a refusal message.
     RestoreState = 7,
+    /// In: a [`FillsHeader`](super::FillsHeader) and its [`NtFill`](super::NtFill) array. Out:
+    /// nothing. The second method that speaks records rather than JSON, for the same reason `Step`
+    /// does: it is per candle. Sent only on a step that has fills to report, before that step.
+    ///
+    /// Added after version 2 with no bump: a plugin built before it answers
+    /// [`Status::UnknownMethod`](super::Status::UnknownMethod), which the host takes as "not
+    /// interested" and stops sending. Such a plugin is limited, not misread.
+    Fills = 8,
 }
 
 impl Method {
@@ -71,6 +79,7 @@ impl Method {
             5 => Some(Method::Indicators),
             6 => Some(Method::StoreState),
             7 => Some(Method::RestoreState),
+            8 => Some(Method::Fills),
             _ => None,
         }
     }

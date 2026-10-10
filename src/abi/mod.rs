@@ -43,10 +43,10 @@ pub mod plugin;
 pub mod record;
 pub mod status;
 
-pub use frame::{StepReplyHeader, StepRequestHeader};
+pub use frame::{FillsHeader, StepReplyHeader, StepRequestHeader};
 pub use manifest::Manifest;
 pub use method::Method;
-pub use record::{AbiError, NtAction, NtCandle, NtHolding, NtOrderView};
+pub use record::{AbiError, NtAction, NtCandle, NtFill, NtHolding, NtOrderView};
 pub use status::Status;
 
 /// The version of the waist itself: the symbol set, the method tags, and the record layouts.

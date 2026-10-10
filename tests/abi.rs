@@ -11,9 +11,9 @@ use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 use neurotrader_sdk::abi::record::tag;
-use neurotrader_sdk::abi::{AbiError, NtAction, NtCandle, NtHolding, NtOrderView, frame};
+use neurotrader_sdk::abi::{AbiError, NtAction, NtCandle, NtFill, NtHolding, NtOrderView, frame};
 use neurotrader_sdk::quant::OHLC;
-use neurotrader_sdk::trading::{Action, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderType, TimeInForce};
+use neurotrader_sdk::trading::{Action, Fill, FillReport, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderType, TimeInForce};
 
 fn ticker() -> TickerId {
     TickerId::from(Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888))
@@ -43,8 +43,10 @@ fn the_records_are_the_size_the_abi_says_they_are() {
     assert_eq!(size_of::<NtCandle>(), 128);
     assert_eq!(size_of::<NtOrderView>(), 160);
     assert_eq!(size_of::<NtAction>(), 112);
+    assert_eq!(size_of::<NtFill>(), 120);
     assert_eq!(size_of::<frame::StepRequestHeader>(), 16);
     assert_eq!(size_of::<frame::StepReplyHeader>(), 16);
+    assert_eq!(size_of::<frame::FillsHeader>(), 16);
 }
 
 /// Every record is a whole number of 8-byte words, which is what lets the arrays sit back to back
@@ -56,8 +58,10 @@ fn every_record_is_a_multiple_of_the_buffer_alignment() {
         size_of::<NtCandle>(),
         size_of::<NtOrderView>(),
         size_of::<NtAction>(),
+        size_of::<NtFill>(),
         size_of::<frame::StepRequestHeader>(),
         size_of::<frame::StepReplyHeader>(),
+        size_of::<frame::FillsHeader>(),
     ] {
         assert_eq!(size % frame::BUFFER_ALIGN, 0, "{} is not a whole number of words", size);
     }
@@ -418,4 +422,59 @@ fn the_reusable_buffer_grows_and_stays_aligned() {
 
     assert!(buffer.capacity() >= 4096);
     assert_eq!(buffer.as_slice().as_ptr() as usize % frame::BUFFER_ALIGN, 0);
+}
+
+/// A fill report crosses whole: the order, the parent when the broker minted the order, the ticker
+/// and side, and the execution itself. An absent parent is the empty id and comes back as `None`.
+#[test]
+fn a_fill_report_round_trips_with_and_without_its_parent() {
+    let placed = OrderId::new();
+    let minted = OrderId::new();
+    let at = Utc.with_ymd_and_hms(2026, 10, 10, 14, 0, 0).unwrap();
+    let own = FillReport {
+        order: placed,
+        parent: None,
+        ticker: ticker(),
+        side: OrderSide::Buy,
+        fill: Fill {
+            price: 101.5,
+            quantity: 0.25,
+            fee: 0.025375,
+            fee_asset: asset(),
+            timestamp: at,
+        },
+    };
+    let child = FillReport {
+        order: minted,
+        parent: Some(placed),
+        side: OrderSide::Sell,
+        ..own.clone()
+    };
+
+    let records = [NtFill::new(&own), NtFill::new(&child)];
+    assert_eq!(records[0].parent, neurotrader_sdk::abi::record::NO_ID);
+
+    let mut buffer = frame::AlignedBuffer::with_capacity(frame::fills_len(2));
+    let written = frame::encode_fills(&records, buffer.as_mut_slice()).expect("the buffer is sized for two");
+    assert_eq!(written, frame::fills_len(2));
+    let decoded = frame::decode_fills(&buffer.as_slice()[..written]).expect("what was just written reads back");
+    assert_eq!(bytes_of(decoded), bytes_of(&records));
+
+    let back = decoded[0].report().expect("a record this build wrote");
+    assert_eq!(back.order, placed);
+    assert_eq!(back.parent, None);
+    assert_eq!(back.ticker, ticker());
+    assert_eq!(back.side, OrderSide::Buy);
+    assert_eq!(back.fill.price, 101.5);
+    assert_eq!(back.fill.quantity, 0.25);
+    assert_eq!(back.fill.fee, 0.025375);
+    assert_eq!(back.fill.fee_asset, asset());
+    assert_eq!(back.fill.timestamp, at);
+    let back = decoded[1].report().expect("a record this build wrote");
+    assert_eq!(back.parent, Some(placed));
+    assert_eq!(back.side, OrderSide::Sell);
+
+    // A payload shorter than its header claims is refused rather than read past its end.
+    let short = &buffer.as_slice()[..written - 8];
+    assert!(matches!(frame::decode_fills(short), Err(AbiError::LengthMismatch { .. })));
 }
