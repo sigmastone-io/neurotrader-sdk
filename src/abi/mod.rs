@@ -32,7 +32,7 @@
 //! not associative, and the run would stop being reproducible with nothing in the strategy being
 //! wrong.
 //!
-//! The design and its reasoning are `doc/Plugins.md` in the engine repository.
+//! The design and its reasoning are `doc/10.algorithm-plugins.md` in the engine repository.
 
 pub mod export;
 pub mod frame;

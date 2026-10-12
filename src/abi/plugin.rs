@@ -9,7 +9,7 @@
 //! # A handle is a pointer, and why it is not a registry
 //!
 //! [`install`] leaks a boxed [`Instance`] and reports its address. There is no table and no lock,
-//! because the host guarantees at most one thread inside a given handle at a time (`doc/Plugins.md`
+//! because the host guarantees at most one thread inside a given handle at a time (`doc/10.algorithm-plugins.md`
 //! §6-7) and a `HashMap` behind a `Mutex` would be paid on every candle of every backtest to insure
 //! against a host that is already out of contract. A handle this library did not issue is undefined
 //! behaviour in exactly the way passing a bad pointer to any C library is; the magic word catches the

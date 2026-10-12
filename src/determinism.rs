@@ -10,7 +10,7 @@
 //!
 //! What it does not promise is that a *plugin* is deterministic. An algorithm can read the clock,
 //! the network or a thread-local generator, and nothing at this boundary can stop it — see
-//! `doc/Neurotrader.md`, "Performance and Correctness". A seed is supplied to every instance and
+//! `doc/01.neurotrader.md`, "Performance and Correctness". A seed is supplied to every instance and
 //! recorded; using it is the author's side of the contract.
 //!
 //! # One seed, derived per component
