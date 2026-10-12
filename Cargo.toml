@@ -32,7 +32,8 @@ features = ["serde", "v4", "zerocopy"]
 version = "1.26.1"
 
 [dependencies.neurotrader-market-data]
-branch = "dev"
+# The catalog-schema branch until neurotrader-market-data#4 merges; then dev again.
+branch = "catalog-schema"
 git = "ssh://git@github.com/ametis-io/neurotrader-market-data.git"
 
 [dependencies.id-type]
@@ -43,3 +44,4 @@ git = "ssh://git@github.com/ametis-io/id-type.git"
 crate-type = ["lib"]
 name = "neurotrader_sdk"
 path = "src/lib.rs"
+

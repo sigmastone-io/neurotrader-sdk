@@ -408,12 +408,12 @@ fn resolve<'a>(entry: &Entry, tickers: &'a [Ticker]) -> Result<Vec<&'a Ticker>, 
         // candle, which is a silently dead series.
         Source::Symbol { symbol, market } => tickers
             .iter()
-            .find(|ticker| ticker.symbol() == symbol && ticker.market() == market)
+            .find(|ticker| ticker.symbol() == symbol && ticker.market() == market.as_str())
             .map(|ticker| vec![ticker])
             .ok_or_else(|| IndicatorError::UnknownSymbol {
                 name: entry.name.clone(),
                 symbol: symbol.clone(),
-                market: format!("{:?}", market),
+                market: market.clone(),
             }),
     }
 }

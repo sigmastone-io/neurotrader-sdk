@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 
 use neurotrader_market_data::TickerId;
-use neurotrader_market_data::market::Market;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -84,8 +83,10 @@ pub enum Source {
     Rule(Rule),
     /// `{"ticker_id": "…"}`.
     Ticker { ticker_id: TickerId },
-    /// `{"symbol": "AAPL", "market": "nasdaq"}`.
-    Symbol { symbol: String, market: Market },
+    /// `{"symbol": "AAPL", "market": "XNAS"}`: the provider's symbol, exactly, and the catalog's
+    /// venue code (an ISO 10383 MIC where one exists, else a lowercase code of the catalog's own).
+    /// A symbol two providers serve on one venue resolves to whichever of them the algorithm reads.
+    Symbol { symbol: String, market: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
