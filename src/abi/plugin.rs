@@ -28,7 +28,7 @@ use crate::abi::record::{AbiError, NtAction};
 use crate::abi::status::Status;
 use crate::quant::OHLC;
 use crate::quant::algorithm::{Adapter, AlgorithmId, Definition};
-use crate::trading::{Holding, Order};
+use crate::trading::{AccountView, Holding, Order};
 
 /// Stamped at the head of every [`Instance`] so that a handle which is merely stale or wrong, rather
 /// than wild, is refused instead of interpreted.
@@ -46,6 +46,7 @@ pub struct Instance {
     holdings: HashMap<AssetId, Holding>,
     market: HashMap<TickerId, OHLC>,
     orders: Vec<Order>,
+    account: AccountView,
     actions: Vec<NtAction>,
     values: Vec<f64>,
 
@@ -75,6 +76,7 @@ pub fn install(mut adapter: Box<dyn Adapter>, seed: u64) -> u64 {
         holdings: HashMap::new(),
         market: HashMap::new(),
         orders: Vec::new(),
+        account: AccountView::default(),
         actions: Vec::new(),
         values: Vec::new(),
         reply_pending: false,
@@ -342,13 +344,13 @@ unsafe fn step(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: 
     // bigger buffer, and re-running the strategy would make this candle happen twice — see
     // `reply_pending`. The incoming payload is ignored precisely because it is the same candle.
     if !instance.reply_pending {
-        let (candles, holdings, orders) = match frame::decode_request(payload) {
-            Ok(parts) => parts,
+        let request = match frame::decode_request(payload) {
+            Ok(request) => request,
             Err(_) => return Status::InvalidInput.as_raw(),
         };
 
         instance.market.clear();
-        for record in candles {
+        for record in request.candles {
             match record.candle() {
                 Ok(candle) => {
                     instance.market.insert(record.ticker_id(), candle);
@@ -357,21 +359,28 @@ unsafe fn step(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: 
             }
         }
         instance.holdings.clear();
-        for record in holdings {
+        for record in request.holdings {
             instance.holdings.insert(record.asset_id(), record.holding());
         }
         instance.orders.clear();
-        for record in orders {
+        for record in request.orders {
             match record.order() {
                 Ok(order) => instance.orders.push(order),
                 Err(_) => return Status::InvalidInput.as_raw(),
             }
         }
+        // A host built before margin sends no record, and what it runs is a spot account.
+        instance.account = match request.account {
+            Some(record) => record.view(request.liabilities),
+            None => AccountView::default(),
+        };
 
         // `run` and not `step`: the provided body is what feeds this candle to the declared
         // indicators before the strategy sees anything, and it is the plugin's side of the wall that
         // owns it.
-        let actions = instance.adapter.run(&instance.holdings, &instance.orders, &instance.market);
+        let actions = instance
+            .adapter
+            .run(&instance.holdings, &instance.orders, &instance.market, &instance.account);
         instance.actions.clear();
         instance.actions.extend(actions.iter().map(NtAction::from_action));
         instance.values = instance.adapter.indicator_values();

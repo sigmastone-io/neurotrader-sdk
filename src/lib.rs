@@ -1,7 +1,8 @@
 //! The NeuroTrader plugin SDK: everything needed to write a trading algorithm, and nothing else.
 //!
 //! An algorithm implements [`quant::algorithm::Adapter`]. The engine hands it candles and the state
-//! of its account, it hands back [`Action`](trading::Action)s. It never simulates a fill, never
+//! of its account — the balances, and on a margin account what it owes and how far it is from being
+//! liquidated ([`AccountView`](trading::AccountView)) — and it hands back [`Action`](trading::Action)s. It never simulates a fill, never
 //! decides a fee, and never reads a file — the host owns all of that.
 //!
 //! # The shape of an algorithm
@@ -55,7 +56,9 @@ pub mod prelude {
     pub use crate::quant::algorithm::{Adapter, AlgorithmError, AlgorithmId, Category, Definition};
     pub use crate::quant::indicators::{CURRENT_VERSION, Handle, IndicatorSet};
     pub use crate::quant::{Interval, OHLC, Period, Schedule, Timestamp};
-    pub use crate::trading::{Action, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce};
+    pub use crate::trading::{
+        AccountView, Action, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce,
+    };
 
     pub use neurotrader_market_data::{AssetId, Ticker, TickerId};
 }

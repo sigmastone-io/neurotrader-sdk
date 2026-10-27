@@ -79,6 +79,22 @@ pub struct Order {
     /// `fills` is the truth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totals: Option<FillTotals>,
+
+    /// The gearing this order asks the broker to fund it at. `1.0` is a spot order: it delivers only
+    /// what the account holds, and is refused when it does not. Anything above it is a margin order
+    /// — the broker borrows what the order cannot deliver from the balance, provided the level is
+    /// one the simulation offers and the account's liabilities after the loan stay within
+    /// `equity * (leverage - 1)`. See [`Order::with_leverage`].
+    #[serde(default = "spot_leverage")]
+    leverage: f64,
+}
+
+/// The leverage of an order that asks for none: what every constructor sets, and what an order
+/// recorded before the field existed reads back as.
+pub const SPOT_LEVERAGE: f64 = 1.0;
+
+fn spot_leverage() -> f64 {
+    SPOT_LEVERAGE
 }
 
 /// What a set of executions adds up to: enough to answer every question about an order's progress
@@ -138,6 +154,28 @@ impl Order {
 
     pub fn time_in_force(&self) -> &TimeInForce {
         &self.time_in_force
+    }
+
+    /// The gearing this order asks for. `1.0` is a spot order; see [`Order::with_leverage`].
+    pub fn leverage(&self) -> f64 {
+        self.leverage
+    }
+
+    /// Asks the broker to fund this order at `leverage`.
+    ///
+    /// Leverage is chosen **per order**, from the levels the simulation offers — the algorithm reads
+    /// them from the account view it is stepped with. The number means one thing: how far the
+    /// account may be geared to fund this trade. A buy of a notional the free balance does not cover
+    /// borrows the shortfall in the quote asset; a sell of more than is held borrows the shortfall in
+    /// the base asset, which is how a short is opened. Either loan is refused unless the account's
+    /// liabilities after it stay within `equity * (leverage - 1)`, and an order whose level the
+    /// simulation does not offer is rejected outright. Nothing is repaid by asking: a borrowed asset
+    /// is repaid automatically the moment the account holds a free balance of it.
+    ///
+    /// Leaving this at `1.0` is a spot order on every account, margin or not.
+    pub fn with_leverage(mut self, leverage: f64) -> Self {
+        self.leverage = leverage;
+        self
     }
 
     /// Status of the order.
@@ -284,6 +322,7 @@ impl Order {
             updated_at: now,
             fills: vec![],
             totals: None,
+            leverage: self.leverage,
         };
         // Update current order to link to the new market order
         self.dependent_orders.push(new_id);
@@ -309,6 +348,7 @@ impl Order {
             updated_at: now,
             fills: vec![],
             totals: None,
+            leverage: self.leverage,
         };
         self.dependent_orders.push(new_id);
         self.updated_at = now;
@@ -365,6 +405,7 @@ impl Order {
             updated_at: now,
             fills: vec![],
             totals: None,
+            leverage: SPOT_LEVERAGE,
         }
     }
 
@@ -400,6 +441,7 @@ impl Order {
         created_at: DateTime<Utc>,
         updated_at: DateTime<Utc>,
         totals: FillTotals,
+        leverage: f64,
     ) -> Self {
         Self {
             id,
@@ -416,6 +458,7 @@ impl Order {
             updated_at,
             fills: vec![],
             totals: Some(totals),
+            leverage,
         }
     }
 }

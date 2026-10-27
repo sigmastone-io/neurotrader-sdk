@@ -8,7 +8,7 @@ use neurotrader_market_data::{AssetId, Ticker, TickerId};
 use crate::quant::OHLC;
 use crate::quant::algorithm::{AlgorithmId, Category, Definition};
 use crate::quant::indicators::IndicatorSet;
-use crate::trading::{Action, FillReport, Holding, Order};
+use crate::trading::{AccountView, Action, FillReport, Holding, Order};
 
 /// Trait defining the interface for trading algorithms.
 ///
@@ -205,11 +205,17 @@ pub trait Adapter: DynClone + Send + Sync {
     /// the strategy sees anything, so [`step`](Self::step) always reads values that include the
     /// candle it is deciding on. An algorithm implements `step`; overriding this instead means its
     /// indicators are never updated.
-    fn run(&mut self, holdings: &HashMap<AssetId, Holding>, open_orders: &[Order], market_state: &HashMap<TickerId, OHLC>) -> Vec<Action> {
+    fn run(
+        &mut self,
+        holdings: &HashMap<AssetId, Holding>,
+        open_orders: &[Order],
+        market_state: &HashMap<TickerId, OHLC>,
+        account: &AccountView,
+    ) -> Vec<Action> {
         if let Some(set) = self.indicator_set_mut() {
             set.update(market_state);
         }
-        self.step(holdings, open_orders, market_state)
+        self.step(holdings, open_orders, market_state, account)
     }
 
     /// What the broker executed against this instance's orders since its last step.
@@ -247,7 +253,20 @@ pub trait Adapter: DynClone + Send + Sync {
     /// an algorithm knows what it asked for but not what became of it — the broker is the only thing
     /// that knows whether an entry filled, whether a bracket is still protecting a position, or
     /// whether the collateral it is holding has been given back.
-    fn step(&mut self, holdings: &HashMap<AssetId, Holding>, open_orders: &[Order], market_state: &HashMap<TickerId, OHLC>) -> Vec<Action>;
+    ///
+    /// `account` is the account beyond its balances: equity, liabilities, the margin level, whether
+    /// a margin call stands, and the leverage the simulation offers ([`AccountView`]). It is what a
+    /// strategy sizes a levered trade against and what it reads to stay clear of liquidation; on a
+    /// spot account it says there is nothing to borrow and the margin level is infinite, so a
+    /// strategy written for margin does not misbehave there. Leverage itself is asked for on the
+    /// order, [`Order::with_leverage`](crate::trading::Order::with_leverage), one level per trade.
+    fn step(
+        &mut self,
+        holdings: &HashMap<AssetId, Holding>,
+        open_orders: &[Order],
+        market_state: &HashMap<TickerId, OHLC>,
+        account: &AccountView,
+    ) -> Vec<Action>;
 
     /// Everything this instance would need to be put back exactly as it is now, for a run that is
     /// being paused.

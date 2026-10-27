@@ -11,9 +11,11 @@ use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 use neurotrader_sdk::abi::record::tag;
-use neurotrader_sdk::abi::{AbiError, NtAction, NtCandle, NtFill, NtHolding, NtOrderView, frame};
+use neurotrader_sdk::abi::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView, frame};
 use neurotrader_sdk::quant::OHLC;
-use neurotrader_sdk::trading::{Action, Fill, FillReport, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderType, TimeInForce};
+use neurotrader_sdk::trading::{
+    AccountView, Action, Fill, FillReport, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderType, TimeInForce,
+};
 
 fn ticker() -> TickerId {
     TickerId::from(Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888))
@@ -44,6 +46,8 @@ fn the_records_are_the_size_the_abi_says_they_are() {
     assert_eq!(size_of::<NtOrderView>(), 160);
     assert_eq!(size_of::<NtAction>(), 112);
     assert_eq!(size_of::<NtFill>(), 120);
+    assert_eq!(size_of::<NtAccount>(), 144);
+    assert_eq!(size_of::<NtLiability>(), 48);
     assert_eq!(size_of::<frame::StepRequestHeader>(), 16);
     assert_eq!(size_of::<frame::StepReplyHeader>(), 16);
     assert_eq!(size_of::<frame::FillsHeader>(), 16);
@@ -59,6 +63,8 @@ fn every_record_is_a_multiple_of_the_buffer_alignment() {
         size_of::<NtOrderView>(),
         size_of::<NtAction>(),
         size_of::<NtFill>(),
+        size_of::<NtAccount>(),
+        size_of::<NtLiability>(),
         size_of::<frame::StepRequestHeader>(),
         size_of::<frame::StepReplyHeader>(),
         size_of::<frame::FillsHeader>(),
@@ -227,6 +233,7 @@ fn a_submission_carries_its_group_but_not_an_id() {
         1.5,
         &TimeInForce::GoodTillCanceled,
         Some(&group),
+        1.0,
     );
 
     assert_eq!(record.order_id, neurotrader_sdk::abi::record::NO_ID);
@@ -287,14 +294,41 @@ fn a_price_the_order_type_needs_cannot_be_absent() {
         1.0,
         &TimeInForce::GoodTillCanceled,
         None,
+        1.0,
     );
     record.limit_price = f64::NAN;
 
     assert_eq!(record.action().unwrap_err(), AbiError::MissingPrice("limit"));
 }
 
+/// The view of a margin account, as a host would build it: a loan in one asset, a call standing,
+/// three levels on offer.
+fn margin_view() -> AccountView {
+    AccountView {
+        assets: 30_000.0,
+        liabilities: 20_000.0,
+        equity: 10_000.0,
+        margin_level: 1.5,
+        margin_call: true,
+        liquidated: false,
+        borrowings: std::collections::HashMap::from([(
+            asset(),
+            Liability {
+                borrowed: 1.0,
+                interest: 0.001,
+            },
+        )]),
+        terms: Some(MarginTerms {
+            leverage_levels: vec![2.0, 3.0, 5.0],
+            margin_call_level: 1.3,
+            normal_level: 1.5,
+            liquidation_level: 1.1,
+        }),
+    }
+}
+
 #[test]
-fn a_step_request_round_trips_all_three_arrays() {
+fn a_step_request_round_trips_every_array_and_the_account() {
     let candles = vec![
         NtCandle::new(&ticker(), &OHLC::one()),
         NtCandle::new(&TickerId::from(Uuid::from_u128(2)), &OHLC::zero()),
@@ -306,22 +340,147 @@ fn a_step_request_round_trips_all_three_arrays() {
         1.0,
         TimeInForce::GoodTillCanceled,
     ))];
+    let view = margin_view();
+    let account = NtAccount::new(&view);
+    let liabilities: Vec<NtLiability> = view
+        .borrowings
+        .iter()
+        .map(|(asset, liability)| NtLiability::new(asset, liability))
+        .collect();
 
-    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(candles.len(), holdings.len(), orders.len()));
-    let written = frame::encode_request(&candles, &holdings, &orders, buffer.as_mut_slice()).expect("the buffer was sized for it");
-    assert_eq!(written, frame::request_len(2, 1, 1));
+    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(candles.len(), holdings.len(), orders.len(), liabilities.len()));
+    let written =
+        frame::encode_request(&candles, &holdings, &orders, &account, &liabilities, buffer.as_mut_slice()).expect("the buffer was sized for it");
+    assert_eq!(written, frame::request_len(2, 1, 1, 1));
 
-    let (out_candles, out_holdings, out_orders) = frame::decode_request(buffer.as_slice()).expect("what this test just wrote");
-    assert_eq!(bytes_of(out_candles), bytes_of(&candles));
-    assert_eq!(bytes_of(out_holdings), bytes_of(&holdings));
-    assert_eq!(bytes_of(out_orders), bytes_of(&orders));
+    let request = frame::decode_request(buffer.as_slice()).expect("what this test just wrote");
+    assert_eq!(bytes_of(request.candles), bytes_of(&candles));
+    assert_eq!(bytes_of(request.holdings), bytes_of(&holdings));
+    assert_eq!(bytes_of(request.orders), bytes_of(&orders));
+    assert_eq!(
+        bytes_of(std::slice::from_ref(request.account.expect("the account travelled"))),
+        bytes_of(&[account])
+    );
+    assert_eq!(bytes_of(request.liabilities), bytes_of(&liabilities));
+    assert_eq!(
+        request.account.unwrap().view(request.liabilities),
+        view,
+        "the view survives the crossing whole"
+    );
+}
+
+/// A request that ends with the three arrays is what a host built before margin sends. It is not
+/// malformed: it is a spot account, and the plugin's side reads it as one.
+#[test]
+fn a_request_without_an_account_record_is_a_spot_account() {
+    let candles = vec![NtCandle::new(&ticker(), &OHLC::one())];
+    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0, 0));
+    frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], buffer.as_mut_slice())
+        .expect("the buffer was sized for it");
+
+    // Cut the record off, which is exactly the payload an older host writes.
+    let arrays_only = &buffer.as_slice()[..frame::request_len(1, 0, 0, 0) - size_of::<NtAccount>()];
+    let request = frame::decode_request(arrays_only).expect("an older host's request still reads");
+
+    assert_eq!(request.candles.len(), 1);
+    assert_eq!(request.account, None);
+    assert!(request.liabilities.is_empty());
+}
+
+/// The spot view is what a plugin is handed when there is no margin to speak of, and every figure on
+/// it has to be the one a strategy written for margin can read without misbehaving.
+#[test]
+fn a_spot_account_crosses_as_one() {
+    let view = AccountView::default();
+    let record = NtAccount::new(&view);
+
+    assert_eq!(record.margin_account, 0);
+    assert!(record.margin_call_level.is_nan(), "an absent threshold is NaN, never a plausible number");
+    assert_eq!(record.view(&[]), view);
+    assert!(!view.is_margin_account());
+    assert!(view.offers(1.0));
+    assert!(!view.offers(2.0));
+    assert_eq!(view.borrowing_capacity(2.0), 0.0);
+}
+
+/// The view's helpers answer the two questions a strategy asks before placing a levered order.
+#[test]
+fn the_view_says_what_is_on_offer_and_how_much_can_still_be_borrowed() {
+    let view = margin_view();
+
+    assert!(view.offers(1.0), "the spot level is always on offer");
+    assert!(view.offers(3.0));
+    assert!(!view.offers(4.0), "a level the simulation does not list is refused");
+    // Liabilities after the loan may reach equity * (leverage - 1): 10_000 * 2 = 20_000, which is
+    // what is already owed, so a 3x order can borrow nothing more; a 5x one has 20_000 of room.
+    assert_eq!(view.borrowing_capacity(3.0), 0.0);
+    assert_eq!(view.borrowing_capacity(5.0), 20_000.0);
+    assert_eq!(view.borrowing_capacity(4.0), 0.0, "no capacity at a level not on offer");
+    assert_eq!(view.liability(&asset()).borrowed, 1.0);
+    assert_eq!(view.liability(&TickerId::from(Uuid::from_u128(9)).0.into()).total(), 0.0);
+}
+
+/// The ladder is capped so the record stays a fixed layout; a view that lists more than the record
+/// holds is truncated to the first slots, which is the host's configuration validation's job to
+/// prevent and this test's job to pin.
+#[test]
+fn the_leverage_ladder_fits_the_record() {
+    let mut view = margin_view();
+    view.terms.as_mut().unwrap().leverage_levels = (1..=MAX_LEVERAGE_LEVELS as u32 + 2).map(|level| level as f64 + 1.0).collect();
+
+    let record = NtAccount::new(&view);
+
+    assert_eq!(record.level_count as usize, MAX_LEVERAGE_LEVELS);
+    assert_eq!(record.view(&[]).terms.unwrap().leverage_levels.len(), MAX_LEVERAGE_LEVELS);
+}
+
+/// Leverage took a word of the reserved tail, so it crosses in both records and a zero there — which
+/// is what every older writer put — reads as the spot level rather than as a refusal.
+#[test]
+fn leverage_crosses_in_both_records_and_a_zero_reads_as_spot() {
+    let order = Order::new_market_order(ticker(), OrderSide::Sell, 1.0, TimeInForce::GoodTillCanceled).with_leverage(3.0);
+
+    let view = NtOrderView::new(&order);
+    assert_eq!(view.leverage(), 3.0);
+    assert_eq!(view.order().expect("a record this build wrote").leverage(), 3.0);
+
+    let record = NtAction::from_action(&Action::SubmitOrder {
+        initiator: Default::default(),
+        order,
+    });
+    assert_eq!(record.leverage, 3.0);
+    let Action::SubmitOrder { order, .. } = record.action().expect("a record this build wrote") else {
+        panic!("a submit record must decode to a submission");
+    };
+    assert_eq!(order.leverage(), 3.0);
+
+    let mut older = NtOrderView::new(&Order::new_market_order(ticker(), OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled));
+    older.leverage = 0.0;
+    assert_eq!(older.leverage(), 1.0);
+    let mut older = NtAction::cancel(&OrderId::new());
+    older.kind = tag::ACTION_SUBMIT;
+    older.ticker = ticker().0.into_bytes();
+    older.quantity = 1.0;
+    older.leverage = 0.0;
+    let Action::SubmitOrder { order, .. } = older.action().expect("a record an older plugin wrote") else {
+        panic!("a submit record must decode to a submission");
+    };
+    assert_eq!(order.leverage(), 1.0);
 }
 
 #[test]
 fn a_step_reply_round_trips_its_actions_and_its_values() {
     let actions = vec![
         NtAction::cancel(&OrderId::new()),
-        NtAction::submit(&ticker(), &OrderSide::Buy, &OrderType::Market, 2.0, &TimeInForce::GoodTillCanceled, None),
+        NtAction::submit(
+            &ticker(),
+            &OrderSide::Buy,
+            &OrderType::Market,
+            2.0,
+            &TimeInForce::GoodTillCanceled,
+            None,
+            1.0,
+        ),
     ];
     let indicators = vec![1.5, f64::NAN, 3.25];
 
@@ -350,6 +509,7 @@ fn a_reply_preserves_the_order_the_actions_were_emitted_in() {
             1.0,
             &TimeInForce::GoodTillCanceled,
             None,
+            1.0,
         ),
     ];
 
@@ -367,13 +527,13 @@ fn a_reply_preserves_the_order_the_actions_were_emitted_in() {
 #[test]
 fn a_buffer_too_small_is_refused_with_the_length_it_needed() {
     let candles = vec![NtCandle::new(&ticker(), &OHLC::one())];
-    let needed = frame::request_len(1, 0, 0);
+    let needed = frame::request_len(1, 0, 0, 0);
 
     let mut buffer = frame::AlignedBuffer::with_capacity(needed - frame::BUFFER_ALIGN);
     let short = &mut buffer.as_mut_slice()[..needed - frame::BUFFER_ALIGN];
 
     assert_eq!(
-        frame::encode_request(&candles, &[], &[], short),
+        frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], short),
         Err(AbiError::LengthMismatch {
             expected: needed,
             actual: needed - frame::BUFFER_ALIGN
@@ -385,8 +545,16 @@ fn a_buffer_too_small_is_refused_with_the_length_it_needed() {
 /// rather than assumed — one comparison per call, against a fault with no symptom at the call site.
 #[test]
 fn a_misaligned_buffer_is_refused_rather_than_read() {
-    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(1, 1, 1));
-    frame::encode_request(&[NtCandle::new(&ticker(), &OHLC::one())], &[], &[], buffer.as_mut_slice()).expect("the aligned buffer works");
+    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(1, 1, 1, 0));
+    frame::encode_request(
+        &[NtCandle::new(&ticker(), &OHLC::one())],
+        &[],
+        &[],
+        &NtAccount::new(&AccountView::default()),
+        &[],
+        buffer.as_mut_slice(),
+    )
+    .expect("the aligned buffer works");
 
     let offset = &buffer.as_slice()[1..];
 
@@ -398,16 +566,29 @@ fn a_misaligned_buffer_is_refused_rather_than_read() {
 #[test]
 fn a_payload_shorter_than_its_header_claims_is_refused() {
     let candles = vec![NtCandle::new(&ticker(), &OHLC::one()), NtCandle::new(&ticker(), &OHLC::zero())];
-    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(2, 0, 0));
-    frame::encode_request(&candles, &[], &[], buffer.as_mut_slice()).expect("the buffer was sized for it");
+    let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(2, 0, 0, 0));
+    frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], buffer.as_mut_slice())
+        .expect("the buffer was sized for it");
 
-    let truncated = &buffer.as_slice()[..frame::request_len(1, 0, 0)];
+    // Shorter than the arrays the header announces: the cut lands inside the second candle.
+    let truncated = &buffer.as_slice()[..frame::request_len(1, 0, 0, 0) - size_of::<NtAccount>()];
 
     assert_eq!(
         frame::decode_request(truncated),
         Err(AbiError::LengthMismatch {
-            expected: frame::request_len(2, 0, 0),
-            actual: frame::request_len(1, 0, 0)
+            expected: frame::request_len(2, 0, 0, 0) - size_of::<NtAccount>(),
+            actual: frame::request_len(1, 0, 0, 0) - size_of::<NtAccount>()
+        })
+    );
+
+    // Long enough for the arrays but cut inside the account record: also refused, since the record
+    // is announced by the bytes being there at all and half of one is not a spot account.
+    let torn = &buffer.as_slice()[..frame::request_len(2, 0, 0, 0) - 8];
+    assert_eq!(
+        frame::decode_request(torn),
+        Err(AbiError::LengthMismatch {
+            expected: frame::request_len(2, 0, 0, 0),
+            actual: frame::request_len(2, 0, 0, 0) - 8
         })
     );
 }

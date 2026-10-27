@@ -1,6 +1,6 @@
 //! The fixed layouts `Step` carries.
 //!
-//! Four records, all `#[repr(C)]`, all little-endian, none with implicit padding — every field is
+//! Seven records, all `#[repr(C)]`, all little-endian, none with implicit padding — every field is
 //! either naturally aligned where it sits or preceded by an explicit `_pad`, so a record's bytes are
 //! fully determined and none of them are uninitialized. Each carries a `reserved` tail, which is
 //! what lets a field be added later without the layout moving.
@@ -20,6 +20,9 @@
 //! | [`NtOrderView`] | the broker's own queue order, oldest first — **not** sorted |
 //! | [`NtAction`] | the order the algorithm emitted them in — **never** reordered |
 //! | [`NtFill`] | sorted ascending by order UUID, then by time |
+//! | [`NtLiability`] | sorted ascending by asset UUID |
+//!
+//! [`NtAccount`] is a single record rather than an array, so it has no order to speak of.
 //!
 //! The first two are sorted because the host holds them in a `HashMap`, and handing an iteration
 //! order across would make a plugin that merely sums in array order produce different results run to
@@ -33,7 +36,10 @@ use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 use crate::quant::{OHLC, Timestamp};
-use crate::trading::{Action, Fill, FillReport, FillTotals, Holding, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce};
+use crate::trading::{
+    AccountView, Action, Fill, FillReport, FillTotals, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderStatus,
+    OrderType, SPOT_LEVERAGE, TimeInForce,
+};
 
 /// Why a record could not be read as the value it claims to be.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -75,6 +81,17 @@ fn read_price(value: f64, what: &'static str) -> Result<f64, AbiError> {
     } else {
         Err(AbiError::MissingPrice(what))
     }
+}
+
+/// The leverage a record carries, or the spot level when it carries none.
+///
+/// The slot used to be part of the `reserved` tail, which every writer zeroed, so a record from a
+/// plugin built before leverage existed reads `0.0` here and means exactly what it meant then: an
+/// order funded from the balance alone. Anything that is not a finite level of at least one is read
+/// the same way rather than refused, because the broker is the one that judges a level and refusing
+/// it here would hide the refusal from the journal.
+fn read_leverage(raw: f64) -> f64 {
+    if raw.is_finite() && raw >= SPOT_LEVERAGE { raw } else { SPOT_LEVERAGE }
 }
 
 /// The `u8` tags the records use for the order enums.
@@ -347,7 +364,10 @@ pub struct NtOrderView {
     pub status: u8,
     pub time_in_force: u8,
     pub _pad: [u8; 4],
-    pub reserved: [u64; 2],
+    /// The gearing the order was placed at; `1.0` for a spot order. Took one word of the reserved
+    /// tail, so the layout did not move — see [`Order::with_leverage`].
+    pub leverage: f64,
+    pub reserved: [u64; 1],
 }
 
 const _: () = assert!(size_of::<NtOrderView>() == 160);
@@ -375,7 +395,8 @@ impl NtOrderView {
             status: status_tag(order.status()),
             time_in_force,
             _pad: [0; 4],
-            reserved: [0; 2],
+            leverage: order.leverage(),
+            reserved: [0; 1],
         }
     }
 
@@ -411,6 +432,11 @@ impl NtOrderView {
         read_tif(self.time_in_force, self.tif_expiry_us)
     }
 
+    /// The gearing the order was placed at, `1.0` where the record predates the field.
+    pub fn leverage(&self) -> f64 {
+        read_leverage(self.leverage)
+    }
+
     /// What is left to trade.
     pub fn remaining_quantity(&self) -> f64 {
         (self.quantity - self.filled_quantity).max(0.0)
@@ -444,6 +470,7 @@ impl NtOrderView {
                 notional: self.filled_notional,
                 fees: self.fees,
             },
+            self.leverage(),
         ))
     }
 }
@@ -537,7 +564,10 @@ pub struct NtAction {
     pub order_type: u8,
     pub time_in_force: u8,
     pub _pad: [u8; 4],
-    pub reserved: [u64; 3],
+    /// The gearing a submit asks for; `1.0` for a spot order and ignored on a cancel or a close.
+    /// Took one word of the reserved tail, so the layout did not move.
+    pub leverage: f64,
+    pub reserved: [u64; 2],
 }
 
 const _: () = assert!(size_of::<NtAction>() == 112);
@@ -551,6 +581,7 @@ impl NtAction {
         quantity: f64,
         time_in_force: &TimeInForce,
         oco: Option<&OcoGroupId>,
+        leverage: f64,
     ) -> Self {
         let (type_tag, trigger_price, limit_price) = type_fields(order_type);
         let (tif_tag, tif_expiry_us) = tif_fields(time_in_force);
@@ -567,7 +598,8 @@ impl NtAction {
             order_type: type_tag,
             time_in_force: tif_tag,
             _pad: [0; 4],
-            reserved: [0; 3],
+            leverage,
+            reserved: [0; 2],
         }
     }
 
@@ -586,7 +618,8 @@ impl NtAction {
             order_type: tag::TYPE_MARKET,
             time_in_force: tag::TIF_GTC,
             _pad: [0; 4],
-            reserved: [0; 3],
+            leverage: SPOT_LEVERAGE,
+            reserved: [0; 2],
         }
     }
 
@@ -612,6 +645,7 @@ impl NtAction {
                 order.quantity(),
                 order.time_in_force(),
                 order.oco_group(),
+                order.leverage(),
             ),
             Action::CancelOrder { order_id, .. } => Self::cancel(order_id),
             Action::CloseOrder { order_id, .. } => Self::close(order_id),
@@ -642,6 +676,7 @@ impl NtAction {
                 if self.oco_group != NO_ID {
                     order.set_oco_group(OcoGroupId::from(Uuid::from_bytes(self.oco_group)));
                 }
+                let order = order.with_leverage(read_leverage(self.leverage));
                 Ok(Action::SubmitOrder {
                     initiator: Default::default(),
                     order,
@@ -656,6 +691,134 @@ impl NtAction {
                 order_id: OrderId::from(Uuid::from_bytes(self.order_id)),
             }),
             value => Err(AbiError::UnknownTag { field: "action kind", value }),
+        }
+    }
+}
+
+/// How many leverage levels an account record can carry, which caps how many a simulation may offer.
+///
+/// A fixed slot count is what keeps [`NtAccount`] a fixed layout. Eight covers every ladder a venue
+/// publishes (1, 2, 3, 5, 10, 20, 50, 100 is already the longest in use) and the host refuses a
+/// configuration that offers more, so a plugin never meets a truncated list.
+pub const MAX_LEVERAGE_LEVELS: usize = 8;
+
+/// The account beyond its balances, as [`AccountView`] crosses the waist. 144 bytes.
+///
+/// One record per step, after the open orders and before the liabilities. Absent thresholds are
+/// `NaN` and `margin_account` is zero on a spot account, which is also what a host built before
+/// margin existed means by sending nothing at all: the frame decoder reports no record, and the
+/// plugin's side builds the spot view from that.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct NtAccount {
+    pub assets: f64,
+    pub liabilities: f64,
+    pub equity: f64,
+    /// Positive infinity when nothing is owed, as on the view.
+    pub margin_level: f64,
+    pub margin_call_level: f64,
+    pub normal_level: f64,
+    pub liquidation_level: f64,
+    /// The first `level_count` entries are the levels on offer, ascending; the rest are zero.
+    pub leverage_levels: [f64; MAX_LEVERAGE_LEVELS],
+    pub level_count: u32,
+    pub margin_call: u8,
+    /// Whether the account is a margin account at all, which is what decides whether the terms above
+    /// mean anything.
+    pub margin_account: u8,
+    pub liquidated: u8,
+    pub _pad: u8,
+    pub reserved: [u64; 2],
+}
+
+const _: () = assert!(size_of::<NtAccount>() == 144);
+
+impl NtAccount {
+    /// The record of a view. The per-asset borrowings travel separately, as [`NtLiability`] records,
+    /// because their count is the account's business and this layout is fixed.
+    pub fn new(view: &AccountView) -> Self {
+        let mut leverage_levels = [0.0; MAX_LEVERAGE_LEVELS];
+        let mut level_count = 0u32;
+        let (margin_call_level, normal_level, liquidation_level) = match &view.terms {
+            Some(terms) => {
+                for (slot, level) in leverage_levels.iter_mut().zip(terms.leverage_levels.iter()) {
+                    *slot = *level;
+                    level_count += 1;
+                }
+                (terms.margin_call_level, terms.normal_level, terms.liquidation_level)
+            }
+            None => (f64::NAN, f64::NAN, f64::NAN),
+        };
+        Self {
+            assets: view.assets,
+            liabilities: view.liabilities,
+            equity: view.equity,
+            margin_level: view.margin_level,
+            margin_call_level,
+            normal_level,
+            liquidation_level,
+            leverage_levels,
+            level_count,
+            margin_call: view.margin_call as u8,
+            margin_account: view.terms.is_some() as u8,
+            liquidated: view.liquidated as u8,
+            _pad: 0,
+            reserved: [0; 2],
+        }
+    }
+
+    /// The view this record describes, with `borrowings` rebuilt from the liability records that
+    /// travelled with it.
+    pub fn view(&self, liabilities: &[NtLiability]) -> AccountView {
+        let terms = (self.margin_account != 0).then(|| MarginTerms {
+            leverage_levels: self.leverage_levels[..(self.level_count as usize).min(MAX_LEVERAGE_LEVELS)].to_vec(),
+            margin_call_level: self.margin_call_level,
+            normal_level: self.normal_level,
+            liquidation_level: self.liquidation_level,
+        });
+        AccountView {
+            assets: self.assets,
+            liabilities: self.liabilities,
+            equity: self.equity,
+            margin_level: self.margin_level,
+            margin_call: self.margin_call != 0,
+            liquidated: self.liquidated != 0,
+            borrowings: liabilities.iter().map(|record| (record.asset_id(), record.liability())).collect(),
+            terms,
+        }
+    }
+}
+
+/// What the account owes in one asset. 48 bytes, the same shape as [`NtHolding`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[repr(C)]
+pub struct NtLiability {
+    pub asset: [u8; 16],
+    pub borrowed: f64,
+    pub interest: f64,
+    pub reserved: [u64; 2],
+}
+
+const _: () = assert!(size_of::<NtLiability>() == 48);
+
+impl NtLiability {
+    pub fn new(asset: &AssetId, liability: &Liability) -> Self {
+        Self {
+            asset: bytes(asset),
+            borrowed: liability.borrowed,
+            interest: liability.interest,
+            reserved: [0; 2],
+        }
+    }
+
+    pub fn asset_id(&self) -> AssetId {
+        AssetId::from(Uuid::from_bytes(self.asset))
+    }
+
+    pub fn liability(&self) -> Liability {
+        Liability {
+            borrowed: self.borrowed,
+            interest: self.interest,
         }
     }
 }

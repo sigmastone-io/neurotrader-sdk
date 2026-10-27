@@ -14,7 +14,7 @@ use neurotrader_market_data::{AssetId, Ticker, TickerId};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use neurotrader_sdk::abi::{Manifest, Method, Status, frame};
+use neurotrader_sdk::abi::{Manifest, Method, NtAccount, NtLiability, Status, frame};
 use neurotrader_sdk::prelude::*;
 use neurotrader_sdk::quant::OHLC;
 
@@ -32,6 +32,9 @@ struct Toy {
     holdings_seen: usize,
     orders_seen: usize,
     fills_seen: usize,
+    /// The margin level the last step showed, so the test can check the account crossed.
+    margin_level_seen: f64,
+    levels_seen: usize,
 }
 
 impl Toy {
@@ -83,10 +86,18 @@ impl Adapter for Toy {
         Ok(())
     }
 
-    fn step(&mut self, holdings: &HashMap<AssetId, Holding>, open_orders: &[Order], market_state: &HashMap<TickerId, OHLC>) -> Vec<Action> {
+    fn step(
+        &mut self,
+        holdings: &HashMap<AssetId, Holding>,
+        open_orders: &[Order],
+        market_state: &HashMap<TickerId, OHLC>,
+        account: &AccountView,
+    ) -> Vec<Action> {
         self.seen += 1;
         self.holdings_seen = holdings.len();
         self.orders_seen = open_orders.len();
+        self.margin_level_seen = account.margin_level;
+        self.levels_seen = account.terms.as_ref().map(|terms| terms.leverage_levels.len()).unwrap_or(0);
         if self.seen != self.buy_on {
             return vec![];
         }
@@ -104,7 +115,13 @@ impl Adapter for Toy {
     }
 
     fn store_state(&self) -> Option<Value> {
-        Some(json!({ "seen": self.seen, "seed": self.seed, "fills": self.fills_seen }))
+        Some(json!({
+            "seen": self.seen,
+            "seed": self.seed,
+            "fills": self.fills_seen,
+            "margin_level": self.margin_level_seen,
+            "levels": self.levels_seen,
+        }))
     }
 
     fn restore_state(&mut self, state: &Value) -> Result<(), AlgorithmError> {
@@ -286,8 +303,36 @@ fn a_step_carries_the_arrays_across_and_brings_actions_back() {
         &Holding::new(1_000.0),
     )];
 
-    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 1, 0));
-    let written = frame::encode_request(&candles, &holdings, &[], request.as_mut_slice()).expect("sized for it");
+    let view = AccountView {
+        assets: 1_000.0,
+        liabilities: 400.0,
+        equity: 600.0,
+        margin_level: 2.5,
+        margin_call: false,
+        liquidated: false,
+        borrowings: HashMap::from([(
+            AssetId::from(Uuid::from_u128(7)),
+            neurotrader_sdk::trading::Liability {
+                borrowed: 400.0,
+                interest: 0.0,
+            },
+        )]),
+        terms: Some(neurotrader_sdk::trading::MarginTerms {
+            leverage_levels: vec![2.0, 3.0],
+            margin_call_level: 1.3,
+            normal_level: 1.5,
+            liquidation_level: 1.1,
+        }),
+    };
+    let account = NtAccount::new(&view);
+    let liabilities: Vec<NtLiability> = view
+        .borrowings
+        .iter()
+        .map(|(asset, liability)| NtLiability::new(asset, liability))
+        .collect();
+
+    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 1, 0, 1));
+    let written = frame::encode_request(&candles, &holdings, &[], &account, &liabilities, request.as_mut_slice()).expect("sized for it");
 
     let (status, payload) = call(handle, Method::Step, &request.as_slice()[..written]);
     assert_eq!(status, Status::Ok.as_raw());
@@ -299,6 +344,13 @@ fn a_step_carries_the_arrays_across_and_brings_actions_back() {
     assert_eq!(actions[0].kind, neurotrader_sdk::abi::record::tag::ACTION_SUBMIT);
     assert_eq!(actions[0].ticker, ticker.0.into_bytes(), "the ticker it saw is the ticker it traded");
     assert!(values.is_empty(), "an algorithm that declares no indicators reports no values");
+
+    // The account crossed beside the arrays: the toy saw the margin level and the two levels on offer.
+    let (status, payload) = call(handle, Method::StoreState, &[]);
+    assert_eq!(status, Status::Ok.as_raw());
+    let state: Value = serde_json::from_slice(&payload).expect("state is JSON");
+    assert_eq!(state["algorithm"]["margin_level"], 2.5);
+    assert_eq!(state["algorithm"]["levels"], 2);
 
     unsafe { nt_instance_free(handle) };
 }
@@ -314,9 +366,12 @@ fn a_step_whose_reply_did_not_fit_is_not_run_a_second_time() {
     call(handle, Method::Setup, &ticker_json());
 
     let candles = [neurotrader_sdk::abi::NtCandle::new(&TickerId::from(Uuid::from_u128(42)), &OHLC::one())];
-    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0));
-    let written = frame::encode_request(&candles, &[], &[], request.as_mut_slice()).expect("sized for it");
-    let request = &request.as_slice()[..written];
+    // No account record at all, as a host built before margin sends it: the toy still steps, on a
+    // spot account.
+    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0, 0));
+    let written =
+        frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], request.as_mut_slice()).expect("sized for it");
+    let request = &request.as_slice()[..written - size_of::<NtAccount>()];
 
     // A buffer that cannot hold one action, so the first attempt must come back short.
     let mut tiny = frame::AlignedBuffer::with_capacity(16);
