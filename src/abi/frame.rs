@@ -14,19 +14,25 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ptr::NonNull;
 
-use crate::abi::record::{AbiError, NtAction, NtCandle, NtFill, NtHolding, NtOrderView};
+use crate::abi::record::{AbiError, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView};
 
 /// The alignment every `Step` buffer must satisfy.
 pub const BUFFER_ALIGN: usize = 8;
 
 /// What the host sends: how many of each array follows.
+///
+/// The arrays come in the order of the fields, then one [`NtAccount`] record, then the liabilities.
+/// `liability_count` sits in what was the header's padding word, and the account record follows the
+/// arrays a version-2 plugin reads, so a request from a host that predates margin is one with no
+/// account and no liabilities, and a request to a plugin that predates them is one whose tail it
+/// never looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct StepRequestHeader {
     pub candle_count: u32,
     pub holding_count: u32,
     pub order_count: u32,
-    pub _pad: u32,
+    pub liability_count: u32,
 }
 
 const _: () = assert!(size_of::<StepRequestHeader>() == 16);
@@ -47,12 +53,17 @@ pub struct StepReplyHeader {
 const _: () = assert!(size_of::<StepReplyHeader>() == 16);
 
 impl StepRequestHeader {
-    /// How many bytes a request with these counts occupies.
-    pub const fn encoded_len(&self) -> usize {
+    /// How many bytes the three arrays a version-2 plugin reads occupy, header included.
+    pub const fn arrays_len(&self) -> usize {
         size_of::<Self>()
             + self.candle_count as usize * size_of::<NtCandle>()
             + self.holding_count as usize * size_of::<NtHolding>()
             + self.order_count as usize * size_of::<NtOrderView>()
+    }
+
+    /// How many bytes a request with these counts occupies, account record and liabilities included.
+    pub const fn encoded_len(&self) -> usize {
+        self.arrays_len() + size_of::<NtAccount>() + self.liability_count as usize * size_of::<NtLiability>()
     }
 }
 
@@ -115,9 +126,14 @@ pub fn decode_fills(input: &[u8]) -> Result<&[NtFill], AbiError> {
     Ok(read_all::<NtFill>(input, &mut at, header.fill_count as usize))
 }
 
-/// The bytes one `Step` request occupies, for the given counts.
-pub const fn request_len(candles: usize, holdings: usize, orders: usize) -> usize {
-    size_of::<StepRequestHeader>() + candles * size_of::<NtCandle>() + holdings * size_of::<NtHolding>() + orders * size_of::<NtOrderView>()
+/// The bytes one `Step` request occupies, for the given counts. The account record is always there.
+pub const fn request_len(candles: usize, holdings: usize, orders: usize, liabilities: usize) -> usize {
+    size_of::<StepRequestHeader>()
+        + candles * size_of::<NtCandle>()
+        + holdings * size_of::<NtHolding>()
+        + orders * size_of::<NtOrderView>()
+        + size_of::<NtAccount>()
+        + liabilities * size_of::<NtLiability>()
 }
 
 /// The bytes one `Step` reply occupies, for the given counts.
@@ -127,16 +143,23 @@ pub const fn reply_len(actions: usize, indicators: usize) -> usize {
 
 /// Writes a request into `out`, which must be at least [`request_len`] bytes and 8-aligned.
 ///
-/// The arrays must already be in the order the contract requires: holdings and candles sorted by
-/// their UUID, open orders in the broker's queue order. This function does not sort — it is called
-/// once per candle, and sorting here would hide a host that is rebuilding its arrays every time
-/// rather than keeping them sorted.
-pub fn encode_request(candles: &[NtCandle], holdings: &[NtHolding], orders: &[NtOrderView], out: &mut [u8]) -> Result<usize, AbiError> {
+/// The arrays must already be in the order the contract requires: holdings, candles and liabilities
+/// sorted by their UUID, open orders in the broker's queue order. This function does not sort — it
+/// is called once per candle, and sorting here would hide a host that is rebuilding its arrays every
+/// time rather than keeping them sorted.
+pub fn encode_request(
+    candles: &[NtCandle],
+    holdings: &[NtHolding],
+    orders: &[NtOrderView],
+    account: &NtAccount,
+    liabilities: &[NtLiability],
+    out: &mut [u8],
+) -> Result<usize, AbiError> {
     let header = StepRequestHeader {
         candle_count: candles.len() as u32,
         holding_count: holdings.len() as u32,
         order_count: orders.len() as u32,
-        _pad: 0,
+        liability_count: liabilities.len() as u32,
     };
     let needed = header.encoded_len();
     check(out, needed)?;
@@ -145,20 +168,35 @@ pub fn encode_request(candles: &[NtCandle], holdings: &[NtHolding], orders: &[Nt
     at = write_all(out, at, candles);
     at = write_all(out, at, holdings);
     at = write_all(out, at, orders);
+    at = write_one(out, at, account);
+    at = write_all(out, at, liabilities);
     Ok(at)
 }
 
-/// The three arrays of a `Step` request, borrowed out of the host's buffer.
-pub type StepRequest<'a> = (&'a [NtCandle], &'a [NtHolding], &'a [NtOrderView]);
+/// A `Step` request, borrowed out of the host's buffer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepRequest<'a> {
+    pub candles: &'a [NtCandle],
+    pub holdings: &'a [NtHolding],
+    pub orders: &'a [NtOrderView],
+    /// `None` from a host built before margin, which sent the three arrays and nothing after them.
+    /// The plugin's side reads that as a spot account.
+    pub account: Option<&'a NtAccount>,
+    pub liabilities: &'a [NtLiability],
+}
 
 /// Reads a request back, borrowing the arrays in place.
+///
+/// The three arrays are required and sized by the header. The account record and the liabilities
+/// behind them are read when the payload carries them, and a payload that ends with the arrays is
+/// accepted as one from a host that predates them.
 pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
     check(input, size_of::<StepRequestHeader>())?;
     let header: StepRequestHeader = read_one(input, 0);
-    let needed = header.encoded_len();
-    if input.len() < needed {
+    let arrays = header.arrays_len();
+    if input.len() < arrays {
         return Err(AbiError::LengthMismatch {
-            expected: needed,
+            expected: arrays,
             actual: input.len(),
         });
     }
@@ -167,7 +205,32 @@ pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
     let candles = read_all::<NtCandle>(input, &mut at, header.candle_count as usize);
     let holdings = read_all::<NtHolding>(input, &mut at, header.holding_count as usize);
     let orders = read_all::<NtOrderView>(input, &mut at, header.order_count as usize);
-    Ok((candles, holdings, orders))
+
+    if input.len() == arrays {
+        return Ok(StepRequest {
+            candles,
+            holdings,
+            orders,
+            account: None,
+            liabilities: &[],
+        });
+    }
+    let needed = header.encoded_len();
+    if input.len() < needed {
+        return Err(AbiError::LengthMismatch {
+            expected: needed,
+            actual: input.len(),
+        });
+    }
+    let account = read_ref::<NtAccount>(input, &mut at);
+    let liabilities = read_all::<NtLiability>(input, &mut at, header.liability_count as usize);
+    Ok(StepRequest {
+        candles,
+        holdings,
+        orders,
+        account: Some(account),
+        liabilities,
+    })
 }
 
 /// Writes a reply into `out`, which must be at least [`reply_len`] bytes and 8-aligned.
@@ -239,6 +302,13 @@ fn write_all<T: Copy>(out: &mut [u8], at: usize, values: &[T]) -> usize {
 fn read_one<T: Copy>(input: &[u8], at: usize) -> T {
     // SAFETY: as `write_one`, on a buffer `check` has already validated.
     unsafe { std::ptr::read(input.as_ptr().add(at) as *const T) }
+}
+
+fn read_ref<'a, T>(input: &'a [u8], at: &mut usize) -> &'a T {
+    // SAFETY: as `read_all`, for a single record.
+    let value = unsafe { &*(input.as_ptr().add(*at) as *const T) };
+    *at += size_of::<T>();
+    value
 }
 
 fn read_all<'a, T>(input: &'a [u8], at: &mut usize, count: usize) -> &'a [T] {

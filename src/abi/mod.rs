@@ -46,7 +46,7 @@ pub mod status;
 pub use frame::{FillsHeader, StepReplyHeader, StepRequestHeader};
 pub use manifest::Manifest;
 pub use method::Method;
-pub use record::{AbiError, NtAction, NtCandle, NtFill, NtHolding, NtOrderView};
+pub use record::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView};
 pub use status::Status;
 
 /// The version of the waist itself: the symbol set, the method tags, and the record layouts.
@@ -63,4 +63,12 @@ pub use status::Status;
 /// which may be fewer, or none (see `Adapter::step`). A version-1 plugin indexing by an assumed
 /// ticker would misread exactly the runs the change exists for, which is what makes this a bump
 /// rather than a note.
+///
+/// Margin arrived after version 2 with no bump, additively: [`NtOrderView`] and [`NtAction`] carry
+/// the order's leverage in a word their `reserved` tails already held (a zero there reads as the
+/// spot level), and the `Step` request grew an [`NtAccount`] record and an [`NtLiability`] array
+/// **after** the arrays a version-2 plugin reads, with the liability count in the header word that
+/// was padding. A plugin built before margin therefore decodes the request it always did, ignores
+/// the tail it does not know about, and places spot orders — limited, not misread — while one built
+/// after it reads a request from an older host as a spot account with no record behind it.
 pub const ABI_VERSION: u32 = 2;
