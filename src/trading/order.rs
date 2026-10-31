@@ -178,6 +178,27 @@ impl Order {
         self
     }
 
+    /// The same order, as a venue will accept it: its quantity on the venue's step and its prices on
+    /// the venue's tick grid.
+    ///
+    /// A strategy sizes an order as a plain number without seeing a step size, and a venue refuses
+    /// anything off its grid rather than rounding it. The broker adapter therefore quantises before it
+    /// submits, and **what it submitted is what the engine records**: the journal, the fills and the
+    /// `open_orders` an algorithm is shown all carry the quantised values, or the engine's ledger and
+    /// the venue's would disagree from the first fill. This is how the adapter writes those values
+    /// back onto the order it was asked to place, keeping its identity and everything else about it.
+    ///
+    /// The quantisation rule is the adapter's and is not repeated here: a quantity is floored to the
+    /// step, a price off the grid is refused rather than moved, so a `Limit` or stop arrives with the
+    /// prices it had and only the quantity changed. The simulator never calls this; it accepts
+    /// arbitrary numbers, which is one of the ways a backtest and a live run can differ.
+    pub fn quantised(mut self, quantity: f64, order_type: OrderType) -> Self {
+        self.quantity = quantity;
+        self.order_type = order_type;
+        self.updated_at = Utc::now();
+        self
+    }
+
     /// Status of the order.
     pub fn status(&self) -> &OrderStatus {
         &self.status
@@ -460,5 +481,26 @@ impl Order {
             totals: Some(totals),
             leverage,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Quantising writes the venue's values back onto the same order: identity, side, time in force
+    /// and the fills already recorded stay, and the status still follows the quantity it now has.
+    #[test]
+    fn quantising_keeps_the_order_and_changes_only_what_the_venue_accepts() {
+        let requested = Order::new_limit_order(TickerId::new(), OrderSide::Buy, 0.123456789, 50_000.0, TimeInForce::GoodTillCanceled);
+        let id = *requested.id();
+        let quantised = requested.quantised(0.12345, OrderType::Limit { price: 50_000.0 });
+
+        assert_eq!(quantised.id(), &id, "the same order, not a new one");
+        assert_eq!(quantised.quantity(), 0.12345);
+        assert_eq!(quantised.order_type(), &OrderType::Limit { price: 50_000.0 });
+        assert_eq!(quantised.side(), &OrderSide::Buy);
+        assert_eq!(quantised.status(), &OrderStatus::Pending);
+        assert_eq!(quantised.remaining_quantity(), 0.12345, "what is left to trade is the quantised quantity");
     }
 }
