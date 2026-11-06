@@ -8,7 +8,7 @@ dyn-clone = "1.0.20"
 # The generator behind `determinism::Prng` is written out here rather than taken from `rand`, but the
 # `Rng` impl is what lets an algorithm use `rand`'s distributions with it.
 rand = "0.10.3"
-serde_json = "1.0.151"
+serde_json = "1.0.154"
 
 [dependencies.chrono]
 features = ["serde"]
@@ -29,7 +29,7 @@ version = "0.1.44"
 # Not used directly: the `id_type!` macro expands to code that names it.
 [dependencies.uuid]
 features = ["serde", "v4", "zerocopy"]
-version = "1.26.1"
+version = "1.29.0"
 
 [dependencies.neurotrader-market-data]
 branch = "dev"
