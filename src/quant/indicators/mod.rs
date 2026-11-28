@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! Technical indicators, and the machinery that puts them in an algorithm's hands.
 //!
 //! An algorithm *declares* the indicators it needs and then simply reads their values. It does not

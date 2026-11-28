@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! What an algorithm is shown of its account beyond the balances: what it owes, what it is worth
 //! net of that, how close it is to being liquidated, and what leverage the simulation offers.
 //!

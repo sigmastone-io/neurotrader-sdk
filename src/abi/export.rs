@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The macro that turns `Adapter` implementations into a loadable plugin.
 
 /// Generates the `extern "C"` symbols the engine resolves, for one or more algorithms.

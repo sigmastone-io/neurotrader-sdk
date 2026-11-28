@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The plugin boundary: the layouts and tags both sides of the waist agree on.
 //!
 //! A plugin is a native dynamic library and the engine is a separate binary, so nothing they

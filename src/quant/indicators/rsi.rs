@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 use serde::{Deserialize, Serialize};
 
 use crate::quant::{OHLC, indicators::indicator::Indicator};

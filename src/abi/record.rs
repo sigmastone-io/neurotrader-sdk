@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The fixed layouts `Step` carries.
 //!
 //! Seven records, all `#[repr(C)]`, all little-endian, none with implicit padding — every field is

@@ -1,4 +1,0 @@
-[net]
-# The two private dependencies are fetched over SSH; cargo's built-in git client cannot use the
-# machine's key or agent, so it shells out to `git` instead.
-git-fetch-with-cli = true

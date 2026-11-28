@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The logging target vocabulary available to an algorithm.
 //!
 //! Targets name semantic components, not modules. The engine defines one per subsystem and builds

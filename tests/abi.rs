@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The plugin boundary's layouts, and what they promise.
 //!
 //! Two things are being pinned here. The **sizes** are part of the ABI: a record that changes size

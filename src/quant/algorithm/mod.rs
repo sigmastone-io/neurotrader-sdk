@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The strategy plugin contract.
 //!
 //! [`Adapter`] is the trait every trading algorithm implements, [`Definition`] is the catalog entry

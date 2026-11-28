@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! Getting a plugin's log events to the host's subscriber.
 //!
 //! A plugin is a separate dynamic library, so it has **its own copy of `tracing`'s global

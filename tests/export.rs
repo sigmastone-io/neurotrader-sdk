@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The generated exports, driven the way the engine will drive them.
 //!
 //! `export_algorithms!` produces `extern "C"` symbols, and a macro is only checked when it is

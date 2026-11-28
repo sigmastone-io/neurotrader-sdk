@@ -1,7 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+# SPDX-License-Identifier: MPL-2.0
+
 [package]
 edition = "2024"
 name = "neurotrader-sdk"
 version = "0.1.0"
+description = "The plugin SDK for NeuroTrader algorithms."
+license = "MPL-2.0"
+repository = "https://github.com/sigmastone-io/neurotrader-sdk"
 
 [dependencies]
 dyn-clone = "1.0.20"
@@ -33,11 +39,11 @@ version = "1.29.0"
 
 [dependencies.neurotrader-market-data]
 branch = "dev"
-git = "ssh://git@github.com/sigmastone-io/neurotrader-market-data.git"
+git = "https://github.com/sigmastone-io/neurotrader-market-data.git"
 
 [dependencies.id-type]
 branch = "dev"
-git = "ssh://git@github.com/sigmastone-io/id-type.git"
+git = "https://github.com/sigmastone-io/id-type.git"
 
 [lib]
 crate-type = ["lib"]

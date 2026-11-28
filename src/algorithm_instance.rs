@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The identity of one configured algorithm inside a run.
 //!
 //! A runner may hold several instances of the same algorithm — the same strategy with two sets of
