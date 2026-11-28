@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! How `Step`'s arrays are laid out in a buffer.
 //!
 //! A count header followed by the arrays, back to back, with no separators and no padding between

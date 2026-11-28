@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The plugin's side of the waist: what [`export_algorithms!`](crate::export_algorithms) generates
 //! calls into here.
 //!

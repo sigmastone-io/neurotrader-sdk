@@ -251,12 +251,16 @@ not find it.
 
 ## Building
 
-Two dependencies — `neurotrader-market-data` and `id-type` — are private repositories fetched over
-SSH, so a working key or agent for GitHub is required. `.cargo/config.toml` sets
-`git-fetch-with-cli = true` for that reason.
-
 ```bash
 cargo build
+cargo test
 ```
 
-Rust 2024 edition; a toolchain of 1.85 or newer.
+Rust 2024 edition; a toolchain of 1.85 or newer. The two git dependencies, `neurotrader-market-data`
+and `id-type`, are public and fetched over HTTPS.
+
+## Licence
+
+The SDK is licensed under the [Mozilla Public License 2.0](LICENSE). The licence applies file by file:
+changes to the SDK's own files are shared under the same terms, while a plugin built on the SDK is
+your own work and can be licensed however you choose, closed source included.

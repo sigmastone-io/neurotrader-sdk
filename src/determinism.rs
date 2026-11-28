@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! Reproducibility: the one seed a run is drawn from, how a component derives its own from it, and
 //! the generator every seeded component uses.
 //!

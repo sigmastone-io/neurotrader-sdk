@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 use std::collections::{HashMap, HashSet};
 
 use neurotrader_market_data::{Ticker, TickerId};

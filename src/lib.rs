@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! The NeuroTrader plugin SDK: everything needed to write a trading algorithm, and nothing else.
 //!
 //! An algorithm implements [`quant::algorithm::Adapter`]. The engine hands it candles and the state

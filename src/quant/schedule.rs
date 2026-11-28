@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
 //! When a periodic algorithm acts.
 //!
 //! "Every N candles" is not what a monthly contribution means. An instance configured for thirty
