@@ -1,0 +1,305 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
+//! What a tool reads: the declared inputs of a run, whole or one bar at a time, and a study.
+//!
+//! Two clocks run through these types and are worth keeping apart. The **bars** of the run carry
+//! equity and drawdown, one value each. The **return periods** of the pipeline's return basis carry
+//! returns, log returns, the benchmark and the risk-free rate, and are usually fewer: a run on hourly
+//! bars is analysed on daily returns unless the user says otherwise. A series a tool returns is on
+//! the bars.
+
+use crate::analysis::definition::Input;
+use crate::quant::Timestamp;
+
+/// One closed round trip: a lot from the fill that opened it to the fill that exhausted it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trade {
+    pub opened_at: Timestamp,
+    pub closed_at: Timestamp,
+    pub quantity: f64,
+    /// What the lot cost, in the run's primary quote asset. `None` where a leg could not be valued
+    /// at the moment of its fill.
+    pub cost: Option<f64>,
+    /// What the lot brought, in the same asset, or `None` likewise.
+    pub proceeds: Option<f64>,
+    /// The net profit or loss. `None` where either leg could not be valued: such a trip happened and
+    /// is counted, and has no figure to score. A tool says how it treats one; it does not read it as
+    /// zero.
+    pub pnl: Option<f64>,
+    /// Bars between opening and closing, as the broker counted them.
+    pub holding_steps: u64,
+    /// Whether the lot was a short: opened by delivering the asset, closed by receiving it back.
+    pub short: bool,
+}
+
+/// The declared inputs of one run, for a tool at [`Point::AfterRun`](crate::analysis::Point::AfterRun).
+///
+/// Each input is a borrowed slice, because the host computes it once and lends the same memory to
+/// every tool of the pipeline.
+///
+/// **An accessor panics when the tool did not declare the input.** There is no value it could
+/// return that would not be read as data: an empty slice is a run with no trades. Reading what was
+/// not declared is a defect of the tool, never a property of the run, so it ends the step as a
+/// failure on the first call. A declared input the run cannot supply never reaches a tool at all;
+/// the host reports the step as not computable instead.
+///
+/// The setters are for the host, and for a test that drives a tool.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs<'a> {
+    timestamps: &'a [Timestamp],
+    period_ends: Option<&'a [Timestamp]>,
+    equity: Option<&'a [f64]>,
+    drawdown: Option<&'a [f64]>,
+    returns: Option<&'a [f64]>,
+    log_returns: Option<&'a [f64]>,
+    benchmark: Option<&'a [f64]>,
+    risk_free: Option<&'a [f64]>,
+    trades: Option<&'a [Trade]>,
+}
+
+impl<'a> Inputs<'a> {
+    /// The inputs of a run whose bars are at `timestamps`, with nothing else supplied yet.
+    pub fn new(timestamps: &'a [Timestamp]) -> Self {
+        Self {
+            timestamps,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_equity(mut self, equity: &'a [f64]) -> Self {
+        self.equity = Some(equity);
+        self
+    }
+
+    pub fn with_drawdown(mut self, drawdown: &'a [f64]) -> Self {
+        self.drawdown = Some(drawdown);
+        self
+    }
+
+    /// The end of each return period, which every series on the return basis is aligned with.
+    pub fn with_period_ends(mut self, period_ends: &'a [Timestamp]) -> Self {
+        self.period_ends = Some(period_ends);
+        self
+    }
+
+    pub fn with_returns(mut self, returns: &'a [f64]) -> Self {
+        self.returns = Some(returns);
+        self
+    }
+
+    pub fn with_log_returns(mut self, log_returns: &'a [f64]) -> Self {
+        self.log_returns = Some(log_returns);
+        self
+    }
+
+    pub fn with_benchmark(mut self, benchmark: &'a [f64]) -> Self {
+        self.benchmark = Some(benchmark);
+        self
+    }
+
+    pub fn with_risk_free(mut self, risk_free: &'a [f64]) -> Self {
+        self.risk_free = Some(risk_free);
+        self
+    }
+
+    pub fn with_trades(mut self, trades: &'a [Trade]) -> Self {
+        self.trades = Some(trades);
+        self
+    }
+
+    /// The time of each bar of the run. Always present, since a returned series is laid on it.
+    pub fn timestamps(&self) -> &'a [Timestamp] {
+        self.timestamps
+    }
+
+    /// The end of each return period: one per value of [`returns`](Self::returns) and of every
+    /// other series on the return basis. Present when any of those is declared.
+    pub fn period_ends(&self) -> &'a [Timestamp] {
+        self.period_ends.unwrap_or_else(|| undeclared("the return periods"))
+    }
+
+    /// Equity per bar, in the run's primary quote asset.
+    pub fn equity(&self) -> &'a [f64] {
+        self.equity.unwrap_or_else(|| undeclared(Input::Equity.as_str()))
+    }
+
+    /// Drawdown per bar: the fall from the running peak of equity as a fraction of that peak, zero
+    /// at a peak and never negative.
+    pub fn drawdown(&self) -> &'a [f64] {
+        self.drawdown.unwrap_or_else(|| undeclared(Input::Drawdown.as_str()))
+    }
+
+    /// Simple returns, one per return period.
+    pub fn returns(&self) -> &'a [f64] {
+        self.returns.unwrap_or_else(|| undeclared(Input::Returns.as_str()))
+    }
+
+    /// Log returns, one per return period.
+    pub fn log_returns(&self) -> &'a [f64] {
+        self.log_returns.unwrap_or_else(|| undeclared(Input::LogReturns.as_str()))
+    }
+
+    /// The benchmark's simple returns over the same periods.
+    pub fn benchmark(&self) -> &'a [f64] {
+        self.benchmark.unwrap_or_else(|| undeclared(Input::Benchmark.as_str()))
+    }
+
+    /// The risk-free simple return of each period.
+    pub fn risk_free(&self) -> &'a [f64] {
+        self.risk_free.unwrap_or_else(|| undeclared(Input::RiskFree.as_str()))
+    }
+
+    /// The closed round trips, in the order they closed.
+    pub fn trades(&self) -> &'a [Trade] {
+        self.trades.unwrap_or_else(|| undeclared(Input::Trades.as_str()))
+    }
+}
+
+/// One bar of the run, for a tool at [`Point::PerBar`](crate::analysis::Point::PerBar).
+///
+/// The per-bar inputs have a value on every bar. The inputs on the return basis have one only on the
+/// bar that closes a return period, and are `None` on the others; a tool that accumulates returns
+/// does so on those bars alone.
+///
+/// As with [`Inputs`], reading an input the tool did not declare panics.
+#[derive(Clone, Debug)]
+pub struct Bar<'a> {
+    index: usize,
+    timestamp: Timestamp,
+    equity: Option<f64>,
+    drawdown: Option<f64>,
+    period_return: Option<Option<f64>>,
+    period_log_return: Option<Option<f64>>,
+    period_benchmark: Option<Option<f64>>,
+    period_risk_free: Option<Option<f64>>,
+    trades: Option<&'a [Trade]>,
+}
+
+impl<'a> Bar<'a> {
+    /// The bar at position `index` of the run, with nothing else supplied yet.
+    pub fn new(index: usize, timestamp: Timestamp) -> Self {
+        Self {
+            index,
+            timestamp,
+            equity: None,
+            drawdown: None,
+            period_return: None,
+            period_log_return: None,
+            period_benchmark: None,
+            period_risk_free: None,
+            trades: None,
+        }
+    }
+
+    pub fn with_equity(mut self, equity: f64) -> Self {
+        self.equity = Some(equity);
+        self
+    }
+
+    pub fn with_drawdown(mut self, drawdown: f64) -> Self {
+        self.drawdown = Some(drawdown);
+        self
+    }
+
+    /// Supplies the return of the period this bar closes, or `None` for a bar that closes none.
+    pub fn with_period_return(mut self, period_return: Option<f64>) -> Self {
+        self.period_return = Some(period_return);
+        self
+    }
+
+    pub fn with_period_log_return(mut self, period_log_return: Option<f64>) -> Self {
+        self.period_log_return = Some(period_log_return);
+        self
+    }
+
+    pub fn with_period_benchmark(mut self, period_benchmark: Option<f64>) -> Self {
+        self.period_benchmark = Some(period_benchmark);
+        self
+    }
+
+    pub fn with_period_risk_free(mut self, period_risk_free: Option<f64>) -> Self {
+        self.period_risk_free = Some(period_risk_free);
+        self
+    }
+
+    /// Supplies the round trips that closed on this bar.
+    pub fn with_trades(mut self, trades: &'a [Trade]) -> Self {
+        self.trades = Some(trades);
+        self
+    }
+
+    /// The position of the bar in the run, from zero.
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn timestamp(&self) -> Timestamp {
+        self.timestamp
+    }
+
+    pub fn equity(&self) -> f64 {
+        self.equity.unwrap_or_else(|| undeclared(Input::Equity.as_str()))
+    }
+
+    pub fn drawdown(&self) -> f64 {
+        self.drawdown.unwrap_or_else(|| undeclared(Input::Drawdown.as_str()))
+    }
+
+    /// The simple return of the period this bar closes, or `None` when it closes none.
+    pub fn period_return(&self) -> Option<f64> {
+        self.period_return.unwrap_or_else(|| undeclared(Input::Returns.as_str()))
+    }
+
+    pub fn period_log_return(&self) -> Option<f64> {
+        self.period_log_return.unwrap_or_else(|| undeclared(Input::LogReturns.as_str()))
+    }
+
+    pub fn period_benchmark(&self) -> Option<f64> {
+        self.period_benchmark.unwrap_or_else(|| undeclared(Input::Benchmark.as_str()))
+    }
+
+    pub fn period_risk_free(&self) -> Option<f64> {
+        self.period_risk_free.unwrap_or_else(|| undeclared(Input::RiskFree.as_str()))
+    }
+
+    /// The round trips that closed on this bar, which is usually none.
+    pub fn trades(&self) -> &'a [Trade] {
+        self.trades.unwrap_or_else(|| undeclared(Input::Trades.as_str()))
+    }
+}
+
+/// The runs of one research effort, for a tool at [`Point::AcrossRuns`](crate::analysis::Point::AcrossRuns).
+///
+/// The trial count is separate from the series because they answer different questions. Every
+/// configuration that was started counts as a trial, whether it finished or not, since the
+/// correction for having chosen among many is a correction for how many were tried. Only the trials
+/// that finished have returns.
+#[derive(Clone, Debug)]
+pub struct Study<'a> {
+    trials: u64,
+    returns: Vec<&'a [f64]>,
+}
+
+impl<'a> Study<'a> {
+    /// A study of `trials` trials, with the return series of those that finished. The series are on
+    /// the same return periods and are therefore of one length.
+    pub fn new(trials: u64, returns: Vec<&'a [f64]>) -> Self {
+        Self { trials, returns }
+    }
+
+    /// How many configurations were tried.
+    pub fn trials(&self) -> u64 {
+        self.trials
+    }
+
+    /// The return series of each finished trial, in a fixed order.
+    pub fn returns(&self) -> &[&'a [f64]] {
+        &self.returns
+    }
+}
+
+/// Ends the call of a tool that read what it did not declare.
+fn undeclared<T>(input: &str) -> T {
+    panic!("the tool read {input}, which its definition does not declare")
+}
