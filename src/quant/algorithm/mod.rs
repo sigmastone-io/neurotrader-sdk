@@ -10,6 +10,8 @@
 pub mod adapter;
 pub mod category;
 pub mod definition;
+pub mod parameters;
+pub mod slots;
 
 pub use adapter::Adapter;
 pub use adapter::AlgorithmError;
@@ -17,3 +19,5 @@ pub use adapter::InstanceState;
 pub use category::Category;
 pub use definition::AlgorithmId;
 pub use definition::Definition;
+pub use parameters::{ParameterRange, parameter_ranges};
+pub use slots::{NamedAsset, Requirement, Role, Slot, Slots};

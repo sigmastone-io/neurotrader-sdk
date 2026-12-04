@@ -56,12 +56,11 @@ pub mod prelude {
     pub use crate::algorithm_instance::AlgorithmInstanceId;
     pub use crate::determinism::Prng;
     pub use crate::logging::targets;
-    pub use crate::quant::algorithm::{Adapter, AlgorithmError, AlgorithmId, Category, Definition};
+    pub use crate::quant::algorithm::{Adapter, AlgorithmError, AlgorithmId, Category, Definition, Requirement, Role, Slot, Slots};
     pub use crate::quant::indicators::{CURRENT_VERSION, Handle, IndicatorSet};
     pub use crate::quant::{Interval, OHLC, Period, Schedule, Timestamp};
     pub use crate::trading::{
         AccountView, Action, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce,
     };
-
-    pub use neurotrader_market_data::{AssetId, Ticker, TickerId};
+    pub use neurotrader_market_data::{AssetId, AssetType, Ticker, TickerId};
 }

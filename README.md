@@ -98,6 +98,36 @@ exactly the name the declaration gave it. `source` decides which ticker feeds an
 zero is a plausible value and a consumer cannot tell it apart from a real one. Test for finiteness
 before you trade on it.
 
+## Instrument slots
+
+An algorithm that reads more than one instrument has to know which ticker is which. It may declare
+its slots in `Definition::slots`: for each a key, a `Role` (`signal`, read and never traded, or
+`traded`), a label, and for the base and the quote asset a `Requirement` (`Any`, a `Class` of the
+catalog, or one `Asset` by its id). `Slots::assign` is then the one rule its tickers reach the
+slots by: a ticker fills a slot when it meets both requirements, every slot takes one ticker and
+every ticker one slot, and where several assignments exist the order the tickers came in decides.
+Call it in `validate` to refuse a set with a sentence the user can act on, and in `setup` to take
+the tickers in slot order.
+
+```rust
+let slots = Slots::new(vec![
+    Slot::new("signal", Role::Signal).base(Requirement::asset(bitcoin, "BTC", "Bitcoin")),
+    Slot::new("traded", Role::Traded),
+]);
+let tickers = slots.assign("Bitcoin Dip Buyer", &tickers)?; // [signal, traded]
+```
+
+The class of an asset is read from the catalog the plugin was built with. A slot that requires a
+class refuses a ticker on an asset listed after that, and says to build the algorithm again.
+
+An algorithm with no slots declared matches its tickers by its own code, as before.
+
+## Parameter ranges
+
+`Definition::parameter_schema` is JSON Schema. A numeric parameter carries `default`, `minimum` and
+`maximum`, the range a user could sensibly sweep; `quant::algorithm::parameter_ranges` reads them
+back.
+
 ## Determinism is half the author's
 
 The engine promises that everything it controls is a function of the data and one `u64`. It derives
@@ -146,6 +176,7 @@ impl Crossover {
                 category: HashSet::from([Category::TechnicalAnalysis]),
                 parameter_schema: None,
                 indicators: None,
+                slots: None,
             },
             indicators: IndicatorSet::default(),
             fast: None,

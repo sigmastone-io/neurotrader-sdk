@@ -49,6 +49,7 @@ impl Toy {
             category: HashSet::from([Category::Test]),
             parameter_schema: Some(json!({ "type": "object" })),
             indicators: None,
+            slots: None,
         }
     }
 

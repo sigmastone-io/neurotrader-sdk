@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::quant::algorithm;
+use crate::quant::algorithm::Slots;
 
 mod id {
     use id_type::id_type;
@@ -24,6 +25,16 @@ pub struct Definition {
     pub name: String,
     pub description: String,
     pub category: HashSet<algorithm::Category>,
+
+    /// The parameter object's JSON Schema, or `None` for an algorithm that takes no parameters.
+    ///
+    /// **The convention for a numeric parameter**: its entry under `properties` has `type`
+    /// `integer` or `number` and carries `default`, `minimum` and `maximum`, with `minimum <= default
+    /// <= maximum`. The range is the range of values a user could sensibly sweep, not the range the
+    /// type allows, and a client reads it as such: to bound a field, to offer a sweep, to compare a
+    /// built algorithm with the specification it was written from. A generated algorithm always
+    /// writes all three; one written by hand should. A boolean parameter has a `default` and no range.
+    /// [`parameter_ranges`](crate::quant::algorithm::parameter_ranges) reads them back.
     pub parameter_schema: Option<Value>,
 
     /// The indicators this algorithm declares, rendered with its default parameters.
@@ -38,4 +49,15 @@ pub struct Definition {
     /// instance returns, so that it goes onto the wire as JSON rather than as JSON inside a string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indicators: Option<Value>,
+
+    /// The instruments this algorithm takes, where it declares them: a slot for each, with its role
+    /// and what it requires of the base and the quote asset.
+    ///
+    /// In the catalog for the same reason as [`indicators`](Self::indicators): a client can show an
+    /// algorithm's slots before it is added to a simulation and offer for each only the tickers that
+    /// fit. `None` is an algorithm that matches its tickers by its own code, as every algorithm did
+    /// before slots existed; the engine reads nothing into it. An algorithm that declares slots calls
+    /// [`Slots::assign`](crate::quant::algorithm::Slots::assign) in `validate` and `setup`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<Slots>,
 }
