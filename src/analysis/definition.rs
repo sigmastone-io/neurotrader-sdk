@@ -224,6 +224,10 @@ pub enum DeclarationError {
     NoLabel(String),
     #[error("the output `{0}` declares `better`, which only a scalar or an interval has")]
     BetterOnUnranked(String),
+    #[error("the output `{0}` declares `headline`, which only a scalar or an interval has")]
+    HeadlineOnUnranked(String),
+    #[error("the headline `{output}` names the companion `{companion}`, which is not another scalar or interval of the tool")]
+    HeadlineCompanion { output: String, companion: String },
     #[error("the table `{0}` declares no column")]
     TableWithoutColumns(String),
     #[error("the output `{0}` declares columns and is not a table")]
@@ -287,6 +291,22 @@ impl ToolDefinition {
             }
             if output.better.is_some() && !matches!(output.kind, OutputType::Scalar | OutputType::Interval) {
                 return Err(DeclarationError::BetterOnUnranked(output.name.clone()));
+            }
+            if let Some(headline) = &output.headline {
+                if !matches!(output.kind, OutputType::Scalar | OutputType::Interval) {
+                    return Err(DeclarationError::HeadlineOnUnranked(output.name.clone()));
+                }
+                if let Some(companion) = &headline.companion {
+                    let figure = self.outputs.iter().any(|other| {
+                        other.name == *companion && other.name != output.name && matches!(other.kind, OutputType::Scalar | OutputType::Interval)
+                    });
+                    if !figure {
+                        return Err(DeclarationError::HeadlineCompanion {
+                            output: output.name.clone(),
+                            companion: companion.clone(),
+                        });
+                    }
+                }
             }
             match (output.kind, output.columns.is_empty()) {
                 (OutputType::Table, true) => return Err(DeclarationError::TableWithoutColumns(output.name.clone())),
