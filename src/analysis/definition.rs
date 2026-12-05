@@ -186,9 +186,14 @@ pub enum Convention {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Resamplable {
-    /// A function of the returns and of what the host rebuilds from them: the equity series on the
-    /// run's starting equity, and its drawdown. A tool that also reads anything else cannot declare
-    /// this.
+    /// A function of the returns, of what the host rebuilds from them (the equity series on the
+    /// run's starting equity, and its drawdown), and of the risk-free return of each period. A tool
+    /// that also reads anything else cannot declare this.
+    ///
+    /// The risk-free series is admitted because it is paired with the returns period by period: the
+    /// host draws periods, and hands over the return and the risk-free return of each period drawn,
+    /// so an excess return in a resampled copy is one that happened. Without it a Sharpe ratio,
+    /// which is defined on excess returns, could never be given an interval.
     Returns,
     /// A function of the round trips and of nothing else.
     Trades,
@@ -225,7 +230,7 @@ pub enum DeclarationError {
     ColumnsOutsideTable(String),
     #[error("the table `{output}` declares the column `{column}` twice")]
     DuplicateColumn { output: String, column: String },
-    #[error("a tool resamplable by returns reads only returns, log returns, equity and drawdown, and this one reads `{0}`")]
+    #[error("a tool resamplable by returns reads only returns, log returns, equity, drawdown and risk-free returns, and this one reads `{0}`")]
     ResamplableReturnsReads(Input),
     #[error("a tool resamplable by trades reads only trades, and this one reads `{0}`")]
     ResamplableTradesReads(Input),
@@ -304,7 +309,7 @@ impl ToolDefinition {
         }
 
         if let Some(resamplable) = self.resamplable {
-            const FROM_RETURNS: [Input; 4] = [Input::Returns, Input::LogReturns, Input::Equity, Input::Drawdown];
+            const FROM_RETURNS: [Input; 5] = [Input::Returns, Input::LogReturns, Input::Equity, Input::Drawdown, Input::RiskFree];
             for input in &self.inputs {
                 match resamplable {
                     Resamplable::Returns if !FROM_RETURNS.contains(input) => return Err(DeclarationError::ResamplableReturnsReads(*input)),

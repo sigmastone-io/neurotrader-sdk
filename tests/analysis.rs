@@ -396,6 +396,21 @@ fn an_output_name_is_lower_case_letters_digits_and_underscores() {
 }
 
 #[test]
+fn a_tool_resamplable_by_returns_may_read_the_risk_free_return_of_each_period() {
+    // A Sharpe ratio is of excess returns. The host draws periods and hands over both series for
+    // the periods drawn, so the pairing survives resampling.
+    let mut definition = definition();
+    definition.inputs = vec![Input::Returns, Input::LogReturns, Input::Equity, Input::Drawdown, Input::RiskFree];
+    assert_eq!(definition.resamplable, Some(Resamplable::Returns));
+    assert_eq!(definition.check(), Ok(()));
+
+    // A tool resampled by trades still reads trades alone.
+    definition.inputs = vec![Input::Trades, Input::RiskFree];
+    definition.resamplable = Some(Resamplable::Trades);
+    assert_eq!(definition.check(), Err(DeclarationError::ResamplableTradesReads(Input::RiskFree)));
+}
+
+#[test]
 fn a_tool_across_runs_reads_the_study() {
     let mut definition = definition();
     definition.point = Point::AcrossRuns;

@@ -49,7 +49,8 @@
 //!
 //! A tool gives point estimates. A tool that declares itself [`Resamplable`] states that its scalar
 //! outputs are a function of one input, and the host may then call it again on resampled copies of
-//! that input and report an interval for any of its scalars. A tool returns an
+//! that input and report an interval for any of its scalars. For returns, the copy carries what the
+//! host rebuilds from them and the risk-free return of each period drawn. A tool returns an
 //! [`IntervalEstimate`] of its own only where a closed form exists. This is why
 //! [`AfterRun::compute`] takes `&self` and must keep nothing between calls.
 //!
