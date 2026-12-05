@@ -38,12 +38,33 @@ pub struct OutputDeclaration {
     /// colours by it; an output with no good direction (a beta, a skewness) leaves it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub better: Option<Better>,
+    /// Set on the few figures of the tool a person should read first. A client shows them ahead of
+    /// the rest, in the order of their ranks; a scalar or an interval alone may be one. Most outputs
+    /// leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headline: Option<Headline>,
     /// The columns of a table, in order. Empty for every other type.
     ///
     /// Declared, where the rows are not, because the declaration is complete: a client lays out the
     /// table's header, and a host names the stored columns, before the tool has run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<ColumnDeclaration>,
+}
+
+/// The place of an output among the figures a person reads first.
+///
+/// The tool declares it, and not the client, for the reason the label and the unit are declared: a
+/// client has no knowledge of any particular tool, and the author of a tool is the one who knows
+/// which of its figures answers the question it was written for.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Headline {
+    /// Where it stands among the headline figures of a pipeline's tools: the lowest first, and the
+    /// order of declaration between equal ranks.
+    pub rank: u32,
+    /// Another scalar or interval of the same tool, by name, shown smaller beside this one: the
+    /// figure that qualifies it (a compound rate beside a total return).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<String>,
 }
 
 /// The five types an output can have.

@@ -78,7 +78,7 @@ pub use context::{Context, Refusal, RunFacts};
 pub use definition::{Convention, DeclarationError, Group, Input, Point, Resamplable, ToolDefinition, ToolId};
 pub use input::{Bar, Inputs, Study, Trade};
 pub use output::{
-    Better, Column, ColumnDeclaration, ColumnType, ContractViolation, Distribution, IntervalEstimate, MAX_SAMPLE, Mark, OutputDeclaration,
+    Better, Column, ColumnDeclaration, ColumnType, ContractViolation, Distribution, Headline, IntervalEstimate, MAX_SAMPLE, Mark, OutputDeclaration,
     OutputType, Outputs, Table, Unit, Value,
 };
 pub use tool::{AcrossRuns, AfterRun, PerBar};

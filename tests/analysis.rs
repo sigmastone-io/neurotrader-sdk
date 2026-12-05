@@ -10,8 +10,8 @@ use neurotrader_market_data::AssetId;
 use neurotrader_sdk::abi::Manifest;
 use neurotrader_sdk::analysis::{
     AcrossRuns, AfterRun, Bar, Better, ColumnDeclaration, ColumnType, Context, ContractViolation, Convention, DeclarationError, Distribution, Group,
-    Input, Inputs, IntervalEstimate, MAX_SAMPLE, OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, Resamplable, RunFacts, Study, Table,
-    ToolDefinition, ToolId, Trade, Unit, Value,
+    Headline, Input, Inputs, IntervalEstimate, MAX_SAMPLE, OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, Resamplable, RunFacts,
+    Study, Table, ToolDefinition, ToolId, Trade, Unit, Value,
 };
 use neurotrader_sdk::quant::{Interval, Timestamp};
 use serde_json::{Value as Json, json};
@@ -28,6 +28,7 @@ fn output(name: &str, kind: OutputType, unit: Unit) -> OutputDeclaration {
         kind,
         unit,
         better: None,
+        headline: None,
         columns: Vec::new(),
     }
 }
@@ -59,6 +60,10 @@ fn definition() -> ToolDefinition {
         outputs: vec![
             OutputDeclaration {
                 better: Some(Better::Higher),
+                headline: Some(Headline {
+                    rank: 10,
+                    companion: Some("volatility".to_owned()),
+                }),
                 ..output("mean", OutputType::Scalar, Unit::Fraction)
             },
             OutputDeclaration {
@@ -215,6 +220,7 @@ fn the_optional_fields_of_a_declaration_may_be_left_out() {
     assert_eq!(definition.parameter_schema, None);
     assert_eq!(definition.resamplable, None);
     assert_eq!(definition.outputs[0].unit, Unit::None);
+    assert_eq!(definition.outputs[0].headline, None);
     assert_eq!(definition.check(), Ok(()));
 }
 
@@ -335,12 +341,32 @@ fn every_rule_of_a_declaration_is_enforced() {
         DeclarationError::NoLabel("mean".to_owned())
     );
     assert_eq!(
-        broken(|d| d.outputs[1].name = "mean".to_owned()),
+        broken(|d| d.outputs[2].name = "mean".to_owned()),
         DeclarationError::DuplicateOutput("mean".to_owned())
     );
     assert_eq!(
         broken(|d| d.outputs[3].better = Some(Better::Higher)),
         DeclarationError::BetterOnUnranked("equity_index".to_owned())
+    );
+    assert_eq!(
+        broken(|d| d.outputs[3].headline = Some(Headline { rank: 1, companion: None })),
+        DeclarationError::HeadlineOnUnranked("equity_index".to_owned())
+    );
+    let companion = |name: &str| DeclarationError::HeadlineCompanion {
+        output: "mean".to_owned(),
+        companion: name.to_owned(),
+    };
+    assert_eq!(
+        broken(|d| d.outputs[0].headline.as_mut().unwrap().companion = Some("mean".to_owned())),
+        companion("mean")
+    );
+    assert_eq!(
+        broken(|d| d.outputs[0].headline.as_mut().unwrap().companion = Some("absent".to_owned())),
+        companion("absent")
+    );
+    assert_eq!(
+        broken(|d| d.outputs[0].headline.as_mut().unwrap().companion = Some("equity_index".to_owned())),
+        companion("equity_index")
     );
     assert_eq!(
         broken(|d| d.outputs[4].columns.clear()),
