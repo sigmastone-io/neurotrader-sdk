@@ -269,23 +269,54 @@ impl<'a> Bar<'a> {
     }
 }
 
-/// The runs of one research effort, for a tool at [`Point::AcrossRuns`](crate::analysis::Point::AcrossRuns).
+/// The candidates one was chosen from, for a tool at [`Point::AcrossRuns`](crate::analysis::Point::AcrossRuns).
 ///
 /// The trial count is separate from the series because they answer different questions. Every
 /// configuration that was started counts as a trial, whether it finished or not, since the
 /// correction for having chosen among many is a correction for how many were tried. Only the trials
 /// that finished have returns.
+///
+/// The series are on the same return periods, so they are of one length, and so are the stamps of
+/// those periods and the risk-free returns where the host supplies them. The setters are for the
+/// host, and for a test that drives a tool.
 #[derive(Clone, Debug)]
 pub struct Study<'a> {
     trials: u64,
     returns: Vec<&'a [f64]>,
+    selected: Option<usize>,
+    period_ends: &'a [Timestamp],
+    risk_free: &'a [f64],
 }
 
 impl<'a> Study<'a> {
     /// A study of `trials` trials, with the return series of those that finished. The series are on
     /// the same return periods and are therefore of one length.
     pub fn new(trials: u64, returns: Vec<&'a [f64]>) -> Self {
-        Self { trials, returns }
+        Self {
+            trials,
+            returns,
+            selected: None,
+            period_ends: &[],
+            risk_free: &[],
+        }
+    }
+
+    /// Names the trial that was chosen, by its position in [`returns`](Self::returns).
+    pub fn with_selected(mut self, selected: usize) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+
+    /// Supplies the stamp of the bar that ends each return period.
+    pub fn with_period_ends(mut self, period_ends: &'a [Timestamp]) -> Self {
+        self.period_ends = period_ends;
+        self
+    }
+
+    /// Supplies the risk-free return of each period.
+    pub fn with_risk_free(mut self, risk_free: &'a [f64]) -> Self {
+        self.risk_free = risk_free;
+        self
     }
 
     /// How many configurations were tried.
@@ -296,6 +327,23 @@ impl<'a> Study<'a> {
     /// The return series of each finished trial, in a fixed order.
     pub fn returns(&self) -> &[&'a [f64]] {
         &self.returns
+    }
+
+    /// The position in [`returns`](Self::returns) of the trial that was chosen, or `None` where no
+    /// finished trial was. The figures that correct for selection are statements about this trial.
+    pub fn selected(&self) -> Option<usize> {
+        self.selected.filter(|selected| *selected < self.returns.len())
+    }
+
+    /// The stamp of the bar that ends each return period, or empty where the host supplies none.
+    pub fn period_ends(&self) -> &'a [Timestamp] {
+        self.period_ends
+    }
+
+    /// The risk-free return of each period, or `None` where the host supplies none. A tool that
+    /// needs excess returns and finds none reads the rate as zero and says so.
+    pub fn risk_free(&self) -> Option<&'a [f64]> {
+        (!self.risk_free.is_empty()).then_some(self.risk_free)
     }
 }
 
