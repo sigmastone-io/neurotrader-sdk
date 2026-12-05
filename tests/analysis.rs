@@ -392,8 +392,8 @@ fn every_rule_of_a_declaration_is_enforced() {
         DeclarationError::ResamplableReturnsReads(Input::Trades)
     );
     assert_eq!(
-        broken(|d| d.inputs.push(Input::Benchmark)),
-        DeclarationError::ResamplableReturnsReads(Input::Benchmark)
+        broken(|d| d.inputs.push(Input::Prices)),
+        DeclarationError::ResamplableReturnsReads(Input::Prices)
     );
     assert_eq!(
         broken(|d| d.resamplable = Some(Resamplable::Trades)),
@@ -434,6 +434,20 @@ fn a_tool_resamplable_by_returns_may_read_the_risk_free_return_of_each_period() 
     definition.inputs = vec![Input::Trades, Input::RiskFree];
     definition.resamplable = Some(Resamplable::Trades);
     assert_eq!(definition.check(), Err(DeclarationError::ResamplableTradesReads(Input::RiskFree)));
+}
+
+#[test]
+fn a_tool_resamplable_by_returns_may_read_the_benchmark_return_of_each_period() {
+    // A beta is of pairs of returns. The host draws periods and hands over the return and the
+    // benchmark return of each period drawn, so the pairing survives resampling.
+    let mut definition = definition();
+    definition.inputs = vec![Input::Returns, Input::Benchmark, Input::RiskFree];
+    assert_eq!(definition.resamplable, Some(Resamplable::Returns));
+    assert_eq!(definition.check(), Ok(()));
+
+    // What is not paired with the returns is still refused.
+    definition.inputs = vec![Input::Returns, Input::Trades];
+    assert_eq!(definition.check(), Err(DeclarationError::ResamplableReturnsReads(Input::Trades)));
 }
 
 #[test]
