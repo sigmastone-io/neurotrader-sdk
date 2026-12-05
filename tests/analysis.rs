@@ -1106,6 +1106,28 @@ fn the_toy_across_runs_tool_counts_every_trial_and_reads_the_finished_ones() {
     assert_eq!(unfinished.get("best_mean"), Some(&Value::Undefined("no trial finished".to_owned())));
 }
 
+#[test]
+fn a_study_names_the_chosen_trial_and_carries_the_clock_only_where_the_host_supplies_them() {
+    let (first, second) = ([0.01, 0.03], [0.02, -0.02]);
+    let bare = Study::new(2, vec![&first, &second]);
+    assert_eq!(bare.selected(), None);
+    assert!(bare.period_ends().is_empty());
+    assert_eq!(bare.risk_free(), None);
+
+    let ends = [start() + Duration::days(1), start() + Duration::days(2)];
+    let free = [0.001, 0.002];
+    let whole = Study::new(2, vec![&first, &second])
+        .with_selected(1)
+        .with_period_ends(&ends)
+        .with_risk_free(&free);
+    assert_eq!(whole.selected(), Some(1));
+    assert_eq!(whole.period_ends(), &ends);
+    assert_eq!(whole.risk_free(), Some(&free[..]));
+
+    // A position no finished trial has names none.
+    assert_eq!(Study::new(2, vec![&first]).with_selected(1).selected(), None);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The manifest
 // ---------------------------------------------------------------------------------------------
