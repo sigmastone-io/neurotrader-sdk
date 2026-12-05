@@ -37,9 +37,16 @@
 //! before `initialize`. An algorithm that draws from it — see [`determinism::Prng`] — makes a run
 //! replayable; one that reaches for `rand::rng()` or the clock makes it not, and nothing at this
 //! boundary can stop it.
+//!
+//! # Analysis tools are a second contract
+//!
+//! What is computed over a finished run is not part of an algorithm. It is a tool, described by a
+//! [`ToolDefinition`](analysis::ToolDefinition) and written against the traits of [`analysis`],
+//! which declare inputs and typed outputs the way an algorithm declares its indicators.
 
 pub mod abi;
 pub mod algorithm_instance;
+pub mod analysis;
 pub mod determinism;
 pub mod logging;
 pub mod quant;

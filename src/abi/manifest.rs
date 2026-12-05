@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::ToolDefinition;
 use crate::quant::algorithm::Definition;
 
 /// Everything `nt_manifest` reports: the versions the library was built against, and every algorithm
@@ -51,6 +52,19 @@ pub struct Manifest {
     /// Every algorithm this library publishes, each with the author-chosen
     /// [`AlgorithmId`](crate::quant::algorithm::AlgorithmId) that is its durable name.
     pub algorithms: Vec<Definition>,
+
+    /// Every analysis tool this library publishes, each with the author-chosen
+    /// [`ToolId`](crate::analysis::ToolId) that is its durable name.
+    ///
+    /// Beside the algorithms rather than in a manifest of its own, because a library is loaded once
+    /// and trusted once. Absent from a manifest written before this field existed, and left out of
+    /// one that has no tools, so that a library publishing only algorithms writes the same bytes it
+    /// always did and a host built before the field reads it unchanged.
+    ///
+    /// The list is all that crosses so far: no method calls a tool across the waist yet, so a host
+    /// can show what a library offers and cannot run it. See [`analysis`](crate::analysis).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
 }
 
 impl Manifest {
@@ -62,6 +76,13 @@ impl Manifest {
             abi_version: super::ABI_VERSION,
             sdk_version: env!("CARGO_PKG_VERSION").to_owned(),
             algorithms,
+            tools: Vec::new(),
         }
+    }
+
+    /// The same manifest, publishing these tools as well.
+    pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tools = tools;
+        self
     }
 }
