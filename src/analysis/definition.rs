@@ -89,7 +89,7 @@ pub enum Point {
     PerBar,
     /// Called once with the whole of a finished run. See [`AfterRun`](crate::analysis::AfterRun).
     AfterRun,
-    /// Called once with the runs of a study. See [`AcrossRuns`](crate::analysis::AcrossRuns).
+    /// Called once with the candidates one was chosen from. See [`AcrossRuns`](crate::analysis::AcrossRuns).
     AcrossRuns,
 }
 
@@ -124,8 +124,9 @@ pub enum Input {
     Signal,
     /// Holdings per instrument per bar.
     Positions,
-    /// The return series of every trial of a study. Only at [`Point::AcrossRuns`].
-    Study,
+    /// The candidates one was chosen from: how many there were, and the return series of each that
+    /// finished. Only at [`Point::AcrossRuns`].
+    Candidates,
 }
 
 impl Input {
@@ -143,7 +144,7 @@ impl Input {
             Input::RiskFree => "risk_free",
             Input::Signal => "signal",
             Input::Positions => "positions",
-            Input::Study => "study",
+            Input::Candidates => "candidates",
         }
     }
 }
@@ -216,10 +217,10 @@ pub enum DeclarationError {
     DuplicateInput(Input),
     #[error("the convention `{0:?}` is declared twice")]
     DuplicateConvention(Convention),
-    #[error("the input `study` is read only at the point `across_runs`")]
-    StudyOutsideAcrossRuns,
-    #[error("a tool at the point `across_runs` reads the input `study`")]
-    AcrossRunsWithoutStudy,
+    #[error("the input `candidates` is read only at the point `across_runs`")]
+    CandidatesOutsideAcrossRuns,
+    #[error("a tool at the point `across_runs` reads the input `candidates`")]
+    AcrossRunsWithoutCandidates,
     #[error("`{0}` is not a name: lower-case letters, digits and underscores, starting with a letter")]
     BadName(String),
     #[error("the output `{0}` is declared twice")]
@@ -278,9 +279,9 @@ impl ToolDefinition {
             }
         }
 
-        match (self.point, inputs.contains(&Input::Study)) {
-            (Point::AcrossRuns, false) => return Err(DeclarationError::AcrossRunsWithoutStudy),
-            (Point::PerBar | Point::AfterRun, true) => return Err(DeclarationError::StudyOutsideAcrossRuns),
+        match (self.point, inputs.contains(&Input::Candidates)) {
+            (Point::AcrossRuns, false) => return Err(DeclarationError::AcrossRunsWithoutCandidates),
+            (Point::PerBar | Point::AfterRun, true) => return Err(DeclarationError::CandidatesOutsideAcrossRuns),
             _ => {}
         }
 

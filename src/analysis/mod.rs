@@ -76,7 +76,7 @@ pub mod tool;
 
 pub use context::{Context, Refusal, RunFacts};
 pub use definition::{Convention, DeclarationError, Group, Input, Point, Resamplable, ToolDefinition, ToolId};
-pub use input::{Bar, Inputs, Study, Trade};
+pub use input::{Bar, Candidates, Inputs, Trade};
 pub use output::{
     Better, Column, ColumnDeclaration, ColumnType, ContractViolation, Distribution, Headline, IntervalEstimate, MAX_SAMPLE, Mark, OutputDeclaration,
     OutputType, Outputs, Table, Unit, Value,

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Sigmastone OÜ
 // SPDX-License-Identifier: MPL-2.0
 
-//! What a tool reads: the declared inputs of a run, whole or one bar at a time, and a study.
+//! What a tool reads: the declared inputs of a run, whole or one bar at a time, and the candidates of a choice.
 //!
 //! Two clocks run through these types and are worth keeping apart. The **bars** of the run carry
 //! equity and drawdown, one value each. The **return periods** of the pipeline's return basis carry
@@ -271,29 +271,29 @@ impl<'a> Bar<'a> {
 
 /// The candidates one was chosen from, for a tool at [`Point::AcrossRuns`](crate::analysis::Point::AcrossRuns).
 ///
-/// The trial count is separate from the series because they answer different questions. Every
-/// configuration that was started counts as a trial, whether it finished or not, since the
-/// correction for having chosen among many is a correction for how many were tried. Only the trials
-/// that finished have returns.
+/// The count is separate from the series because they answer different questions. Every
+/// configuration that was started counts as a candidate, whether it finished or not, since the
+/// correction for having chosen among many is a correction for how many were tried. Only the
+/// candidates that finished have returns.
 ///
 /// The series are on the same return periods, so they are of one length, and so are the stamps of
 /// those periods and the risk-free returns where the host supplies them. The setters are for the
 /// host, and for a test that drives a tool.
 #[derive(Clone, Debug)]
-pub struct Study<'a> {
-    trials: u64,
+pub struct Candidates<'a> {
+    count: u64,
     returns: Vec<&'a [f64]>,
     selected: Option<usize>,
     period_ends: &'a [Timestamp],
     risk_free: &'a [f64],
 }
 
-impl<'a> Study<'a> {
-    /// A study of `trials` trials, with the return series of those that finished. The series are on
-    /// the same return periods and are therefore of one length.
-    pub fn new(trials: u64, returns: Vec<&'a [f64]>) -> Self {
+impl<'a> Candidates<'a> {
+    /// `count` candidates, with the return series of those that finished. The series are on the
+    /// same return periods and are therefore of one length.
+    pub fn new(count: u64, returns: Vec<&'a [f64]>) -> Self {
         Self {
-            trials,
+            count,
             returns,
             selected: None,
             period_ends: &[],
@@ -301,7 +301,7 @@ impl<'a> Study<'a> {
         }
     }
 
-    /// Names the trial that was chosen, by its position in [`returns`](Self::returns).
+    /// Names the candidate that was chosen, by its position in [`returns`](Self::returns).
     pub fn with_selected(mut self, selected: usize) -> Self {
         self.selected = Some(selected);
         self
@@ -320,17 +320,18 @@ impl<'a> Study<'a> {
     }
 
     /// How many configurations were tried.
-    pub fn trials(&self) -> u64 {
-        self.trials
+    pub fn count(&self) -> u64 {
+        self.count
     }
 
-    /// The return series of each finished trial, in a fixed order.
+    /// The return series of each finished candidate, in a fixed order.
     pub fn returns(&self) -> &[&'a [f64]] {
         &self.returns
     }
 
-    /// The position in [`returns`](Self::returns) of the trial that was chosen, or `None` where no
-    /// finished trial was. The figures that correct for selection are statements about this trial.
+    /// The position in [`returns`](Self::returns) of the candidate that was chosen, or `None`
+    /// where no finished candidate was. The figures that correct for selection are statements about
+    /// this candidate.
     pub fn selected(&self) -> Option<usize> {
         self.selected.filter(|selected| *selected < self.returns.len())
     }
