@@ -8,7 +8,7 @@
 //! a trait that let it be none, or two, would put into every host the question of what that means.
 
 use crate::analysis::context::{Context, Refusal};
-use crate::analysis::input::{Bar, Inputs, Candidates};
+use crate::analysis::input::{Bar, Candidates, Inputs};
 use crate::analysis::output::Outputs;
 
 /// A tool called once with the whole of a finished run.

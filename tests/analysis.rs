@@ -9,9 +9,9 @@ use chrono::{Duration, TimeZone, Utc};
 use neurotrader_market_data::AssetId;
 use neurotrader_sdk::abi::Manifest;
 use neurotrader_sdk::analysis::{
-    AcrossRuns, AfterRun, Bar, Better, ColumnDeclaration, ColumnType, Context, ContractViolation, Convention, DeclarationError, Distribution, Group,
-    Headline, Input, Inputs, IntervalEstimate, MAX_SAMPLE, OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, Resamplable, RunFacts,
-    Candidates, Table, ToolDefinition, ToolId, Trade, Unit, Value,
+    AcrossRuns, AfterRun, Bar, Better, Candidates, ColumnDeclaration, ColumnType, Context, ContractViolation, Convention, DeclarationError,
+    Distribution, Group, Headline, Input, Inputs, IntervalEstimate, MAX_SAMPLE, OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal,
+    Resamplable, RunFacts, Table, ToolDefinition, ToolId, Trade, Unit, Value,
 };
 use neurotrader_sdk::quant::{Interval, Timestamp};
 use serde_json::{Value as Json, json};
@@ -334,7 +334,10 @@ fn every_rule_of_a_declaration_is_enforced() {
         broken(|d| d.conventions.push(Convention::Annualisation)),
         DeclarationError::DuplicateConvention(Convention::Annualisation)
     );
-    assert_eq!(broken(|d| d.inputs.push(Input::Candidates)), DeclarationError::CandidatesOutsideAcrossRuns);
+    assert_eq!(
+        broken(|d| d.inputs.push(Input::Candidates)),
+        DeclarationError::CandidatesOutsideAcrossRuns
+    );
     assert_eq!(broken(|d| d.point = Point::AcrossRuns), DeclarationError::AcrossRunsWithoutCandidates);
     assert_eq!(
         broken(|d| d.outputs[0].label = String::new()),
