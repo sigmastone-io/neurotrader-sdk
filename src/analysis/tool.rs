@@ -8,7 +8,7 @@
 //! a trait that let it be none, or two, would put into every host the question of what that means.
 
 use crate::analysis::context::{Context, Refusal};
-use crate::analysis::input::{Bar, Inputs, Study};
+use crate::analysis::input::{Bar, Inputs, Candidates};
 use crate::analysis::output::Outputs;
 
 /// A tool called once with the whole of a finished run.
@@ -47,9 +47,9 @@ pub trait PerBar: Send {
     fn read(&self) -> Outputs;
 }
 
-/// A tool called once with the runs of a study.
+/// A tool called once with the candidates one was chosen from.
 ///
 /// The same rules as [`AfterRun`]: no state between calls, and every declared output filled.
 pub trait AcrossRuns: Send {
-    fn compute(&self, study: &Study<'_>, context: &Context<'_>) -> Result<Outputs, Refusal>;
+    fn compute(&self, candidates: &Candidates<'_>, context: &Context<'_>) -> Result<Outputs, Refusal>;
 }

@@ -11,7 +11,7 @@ use neurotrader_sdk::abi::Manifest;
 use neurotrader_sdk::analysis::{
     AcrossRuns, AfterRun, Bar, Better, ColumnDeclaration, ColumnType, Context, ContractViolation, Convention, DeclarationError, Distribution, Group,
     Headline, Input, Inputs, IntervalEstimate, MAX_SAMPLE, OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, Resamplable, RunFacts,
-    Study, Table, ToolDefinition, ToolId, Trade, Unit, Value,
+    Candidates, Table, ToolDefinition, ToolId, Trade, Unit, Value,
 };
 use neurotrader_sdk::quant::{Interval, Timestamp};
 use serde_json::{Value as Json, json};
@@ -238,7 +238,7 @@ fn every_word_of_the_vocabulary_is_spelt_as_the_design_spells_it() {
         (Input::RiskFree, "risk_free"),
         (Input::Signal, "signal"),
         (Input::Positions, "positions"),
-        (Input::Study, "study"),
+        (Input::Candidates, "candidates"),
     ];
     for (input, word) in inputs {
         assert_eq!(serde_json::to_value(input).unwrap(), json!(word));
@@ -334,8 +334,8 @@ fn every_rule_of_a_declaration_is_enforced() {
         broken(|d| d.conventions.push(Convention::Annualisation)),
         DeclarationError::DuplicateConvention(Convention::Annualisation)
     );
-    assert_eq!(broken(|d| d.inputs.push(Input::Study)), DeclarationError::StudyOutsideAcrossRuns);
-    assert_eq!(broken(|d| d.point = Point::AcrossRuns), DeclarationError::AcrossRunsWithoutStudy);
+    assert_eq!(broken(|d| d.inputs.push(Input::Candidates)), DeclarationError::CandidatesOutsideAcrossRuns);
+    assert_eq!(broken(|d| d.point = Point::AcrossRuns), DeclarationError::AcrossRunsWithoutCandidates);
     assert_eq!(
         broken(|d| d.outputs[0].label = String::new()),
         DeclarationError::NoLabel("mean".to_owned())
@@ -451,10 +451,10 @@ fn a_tool_resamplable_by_returns_may_read_the_benchmark_return_of_each_period() 
 }
 
 #[test]
-fn a_tool_across_runs_reads_the_study() {
+fn a_tool_across_runs_reads_the_candidates() {
     let mut definition = definition();
     definition.point = Point::AcrossRuns;
-    definition.inputs = vec![Input::Study];
+    definition.inputs = vec![Input::Candidates];
     definition.resamplable = None;
     assert_eq!(definition.check(), Ok(()));
 }
@@ -1052,39 +1052,39 @@ fn the_toy_per_bar_tool_is_readable_at_any_bar_and_reading_changes_nothing() {
 // A toy tool across runs
 // ---------------------------------------------------------------------------------------------
 
-/// The best mean return among the finished trials, and how many were tried.
+/// The best mean return among the finished candidates, and how many were tried.
 struct BestMean;
 
 impl AcrossRuns for BestMean {
-    fn compute(&self, study: &Study<'_>, _context: &Context<'_>) -> Result<Outputs, Refusal> {
+    fn compute(&self, candidates: &Candidates<'_>, _context: &Context<'_>) -> Result<Outputs, Refusal> {
         let mut outputs = Outputs::new();
-        outputs.scalar("trials", study.trials() as f64);
-        let best = study
+        outputs.scalar("count", candidates.count() as f64);
+        let best = candidates
             .returns()
             .iter()
             .filter(|returns| !returns.is_empty())
             .map(|returns| returns.iter().sum::<f64>() / returns.len() as f64);
         match best.reduce(f64::max) {
             Some(best) => outputs.scalar("best_mean", best),
-            None => outputs.undefined("best_mean", "no trial finished"),
+            None => outputs.undefined("best_mean", "no candidate finished"),
         }
         Ok(outputs)
     }
 }
 
 #[test]
-fn the_toy_across_runs_tool_counts_every_trial_and_reads_the_finished_ones() {
+fn the_toy_across_runs_tool_counts_every_candidate_and_reads_the_finished_ones() {
     let definition = ToolDefinition {
         id: ToolId::from(Uuid::from_u128(0x72)),
         name: "Best mean".to_owned(),
         description: String::new(),
         group: Group::Selection,
         point: Point::AcrossRuns,
-        inputs: vec![Input::Study],
+        inputs: vec![Input::Candidates],
         conventions: Vec::new(),
         parameter_schema: None,
         outputs: vec![
-            output("trials", OutputType::Scalar, Unit::Count),
+            output("count", OutputType::Scalar, Unit::Count),
             output("best_mean", OutputType::Scalar, Unit::Fraction),
         ],
         resamplable: None,
@@ -1095,28 +1095,28 @@ fn the_toy_across_runs_tool_counts_every_trial_and_reads_the_finished_ones() {
     let context = context(&Json::Null, &run);
     let (first, second) = ([0.01, 0.03], [0.02, -0.02]);
 
-    let study = Study::new(5, vec![&first, &second]);
-    let outputs = BestMean.compute(&study, &context).expect("the toy computes");
+    let candidates = Candidates::new(5, vec![&first, &second]);
+    let outputs = BestMean.compute(&candidates, &context).expect("the toy computes");
     assert_eq!(outputs.conform(&definition, run.bars), Ok(()));
-    assert_eq!(outputs.scalar_value("trials"), Some(5.0));
+    assert_eq!(outputs.scalar_value("count"), Some(5.0));
     assert!(close(outputs.scalar_value("best_mean").unwrap(), 0.02));
 
-    let unfinished = BestMean.compute(&Study::new(3, Vec::new()), &context).expect("the toy computes");
+    let unfinished = BestMean.compute(&Candidates::new(3, Vec::new()), &context).expect("the toy computes");
     assert_eq!(unfinished.conform(&definition, run.bars), Ok(()));
-    assert_eq!(unfinished.get("best_mean"), Some(&Value::Undefined("no trial finished".to_owned())));
+    assert_eq!(unfinished.get("best_mean"), Some(&Value::Undefined("no candidate finished".to_owned())));
 }
 
 #[test]
-fn a_study_names_the_chosen_trial_and_carries_the_clock_only_where_the_host_supplies_them() {
+fn the_candidates_name_the_chosen_one_and_carry_the_clock_only_where_the_host_supplies_them() {
     let (first, second) = ([0.01, 0.03], [0.02, -0.02]);
-    let bare = Study::new(2, vec![&first, &second]);
+    let bare = Candidates::new(2, vec![&first, &second]);
     assert_eq!(bare.selected(), None);
     assert!(bare.period_ends().is_empty());
     assert_eq!(bare.risk_free(), None);
 
     let ends = [start() + Duration::days(1), start() + Duration::days(2)];
     let free = [0.001, 0.002];
-    let whole = Study::new(2, vec![&first, &second])
+    let whole = Candidates::new(2, vec![&first, &second])
         .with_selected(1)
         .with_period_ends(&ends)
         .with_risk_free(&free);
@@ -1124,8 +1124,8 @@ fn a_study_names_the_chosen_trial_and_carries_the_clock_only_where_the_host_supp
     assert_eq!(whole.period_ends(), &ends);
     assert_eq!(whole.risk_free(), Some(&free[..]));
 
-    // A position no finished trial has names none.
-    assert_eq!(Study::new(2, vec![&first]).with_selected(1).selected(), None);
+    // A position no finished candidate has names none.
+    assert_eq!(Candidates::new(2, vec![&first]).with_selected(1).selected(), None);
 }
 
 // ---------------------------------------------------------------------------------------------
