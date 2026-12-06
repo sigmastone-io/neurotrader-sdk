@@ -61,6 +61,9 @@ pub enum AbiError {
 
     #[error("buffer is not 8-aligned, so its records cannot be read in place")]
     Misaligned,
+
+    #[error("the header of a tool frame cannot be read: {0}")]
+    BadHeader(String),
 }
 
 /// The all-zero UUID, which is how every record spells "no id here".

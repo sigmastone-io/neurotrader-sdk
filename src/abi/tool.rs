@@ -1,0 +1,927 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
+//! Analysis tools across the waist: the frame both sides exchange, and the plugin's side of the
+//! calls.
+//!
+//! A tool is addressed the way an algorithm is. The manifest lists it, `nt_instance_new` builds an
+//! instance of it by its [`ToolId`](crate::analysis::ToolId), and `nt_instance_call` reaches it with
+//! the four tags [`Method::ToolCompute`], [`Method::ToolBegin`], [`Method::ToolStep`] and
+//! [`Method::ToolRead`]. No symbol was added for it, so a library that publishes no tool exports
+//! what it always did.
+//!
+//! # The frame
+//!
+//! Every payload but the bars is one frame: a JSON header, then arrays of 8-byte words.
+//!
+//! ```text
+//! word 0            the length of the header in bytes
+//! words 1..         the header, padded with zeros to a whole word
+//! the rest          the arrays, one after another, in the order the header lists their lengths
+//! ```
+//!
+//! The header holds what a fixed layout cannot describe: the parameters of the step, the names of
+//! the outputs, the reason an output is undefined. Every number is in an array, including a single
+//! scalar, for two reasons. The host resamples by calling `compute` thousands of times on series of
+//! the length of the run, and an array is read in place where JSON would be parsed each time. And
+//! JSON has no spelling for `NaN`, which a series legitimately holds for a bar not yet seen, and
+//! which a scalar must be able to carry across so that the host can say the tool returned one.
+//!
+//! Both buffers are 8-aligned, as for [`Method::Step`], and the words are in the byte order of the
+//! machine, since both sides run in one process.
+//!
+//! # What a call may be repeated
+//!
+//! `compute` keeps nothing and `read` changes nothing, so the host's retry with a larger buffer
+//! simply runs them again. `begin` resets the state, so it too may be repeated. `step` answers with
+//! an empty payload, which always fits, so it is never retried.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+
+use crate::abi::frame::BUFFER_ALIGN;
+use crate::abi::method::Method;
+use crate::abi::plugin::{refuse, write_out};
+use crate::abi::record::AbiError;
+use crate::abi::status::Status;
+use crate::analysis::{
+    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Inputs, IntervalEstimate, Outputs, PerBar, RunFacts, Table, Trade, Value,
+};
+use crate::quant::Timestamp;
+
+/// Stamped at the head of every [`ToolInstance`]. It differs from the word an algorithm instance
+/// carries, which is how one `nt_instance_call` tells the two apart.
+pub(crate) const MAGIC: u64 = 0x4e54_5f54_4f4f_4c01;
+
+const WORD: usize = 8;
+
+/// The words of one round trip.
+const TRADE_WORDS: usize = 8;
+
+/// The words of one bar before its round trips.
+const BAR_WORDS: usize = 10;
+
+const TRADE_SHORT: u64 = 1;
+const TRADE_COST: u64 = 1 << 1;
+const TRADE_PROCEEDS: u64 = 1 << 2;
+const TRADE_PNL: u64 = 1 << 3;
+
+const BAR_EQUITY: u64 = 1;
+const BAR_DRAWDOWN: u64 = 1 << 1;
+const BAR_RETURN: u64 = 1 << 2;
+const BAR_RETURN_CLOSED: u64 = 1 << 3;
+const BAR_LOG_RETURN: u64 = 1 << 4;
+const BAR_LOG_RETURN_CLOSED: u64 = 1 << 5;
+const BAR_BENCHMARK: u64 = 1 << 6;
+const BAR_BENCHMARK_CLOSED: u64 = 1 << 7;
+const BAR_RISK_FREE: u64 = 1 << 8;
+const BAR_RISK_FREE_CLOSED: u64 = 1 << 9;
+const BAR_TRADES: u64 = 1 << 10;
+
+// ---------------------------------------------------------------------------------------------
+// The frame.
+
+/// An encoded payload, held as words so that its bytes are 8-aligned wherever it is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Frame {
+    words: Vec<u64>,
+}
+
+impl Frame {
+    /// The bytes to hand across, which start on an 8-byte boundary.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: a `u64` slice is valid as bytes of eight times its length, and `u8` has no
+        // alignment to satisfy.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.words.len() * WORD) }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header<T> {
+    /// The length of each array that follows, in words.
+    arrays: Vec<usize>,
+    body: T,
+}
+
+/// Collects the arrays of a frame, then closes it with its header.
+#[derive(Default)]
+struct Writer {
+    arrays: Vec<usize>,
+    words: Vec<u64>,
+}
+
+impl Writer {
+    fn floats(&mut self, values: &[f64]) {
+        self.arrays.push(values.len());
+        self.words.extend(values.iter().map(|value| value.to_bits()));
+    }
+
+    fn times(&mut self, stamps: &[Timestamp]) {
+        self.arrays.push(stamps.len());
+        self.words.extend(stamps.iter().map(|stamp| stamp.timestamp_micros() as u64));
+    }
+
+    fn trades(&mut self, trades: &[Trade]) {
+        self.arrays.push(trades.len() * TRADE_WORDS);
+        for trade in trades {
+            push_trade(&mut self.words, trade);
+        }
+    }
+
+    fn finish<T: Serialize>(self, body: T) -> Result<Frame, AbiError> {
+        let header = Header { arrays: self.arrays, body };
+        let json = serde_json::to_vec(&header).map_err(|error| AbiError::BadHeader(error.to_string()))?;
+        let mut words = Vec::with_capacity(1 + json.len().div_ceil(WORD) + self.words.len());
+        words.push(json.len() as u64);
+        for chunk in json.chunks(WORD) {
+            let mut word = [0u8; WORD];
+            word[..chunk.len()].copy_from_slice(chunk);
+            words.push(u64::from_ne_bytes(word));
+        }
+        words.extend(self.words);
+        Ok(Frame { words })
+    }
+}
+
+fn push_trade(words: &mut Vec<u64>, trade: &Trade) {
+    let mut flags = 0;
+    if trade.short {
+        flags |= TRADE_SHORT;
+    }
+    if trade.cost.is_some() {
+        flags |= TRADE_COST;
+    }
+    if trade.proceeds.is_some() {
+        flags |= TRADE_PROCEEDS;
+    }
+    if trade.pnl.is_some() {
+        flags |= TRADE_PNL;
+    }
+    words.push(trade.opened_at.timestamp_micros() as u64);
+    words.push(trade.closed_at.timestamp_micros() as u64);
+    words.push(trade.quantity.to_bits());
+    words.push(trade.cost.unwrap_or(0.0).to_bits());
+    words.push(trade.proceeds.unwrap_or(0.0).to_bits());
+    words.push(trade.pnl.unwrap_or(0.0).to_bits());
+    words.push(trade.holding_steps);
+    words.push(flags);
+}
+
+fn read_trade(words: &[u64]) -> Result<Trade, AbiError> {
+    let flags = words[7];
+    let optional = |bit: u64, word: u64| (flags & bit != 0).then(|| f64::from_bits(word));
+    Ok(Trade {
+        opened_at: time(words[0])?,
+        closed_at: time(words[1])?,
+        quantity: f64::from_bits(words[2]),
+        cost: optional(TRADE_COST, words[3]),
+        proceeds: optional(TRADE_PROCEEDS, words[4]),
+        pnl: optional(TRADE_PNL, words[5]),
+        holding_steps: words[6],
+        short: flags & TRADE_SHORT != 0,
+    })
+}
+
+fn read_trades(words: &[u64], into: &mut Vec<Trade>) -> Result<(), AbiError> {
+    if !words.len().is_multiple_of(TRADE_WORDS) {
+        return Err(AbiError::LengthMismatch {
+            expected: words.len().next_multiple_of(TRADE_WORDS) * WORD,
+            actual: words.len() * WORD,
+        });
+    }
+    into.clear();
+    for trade in words.as_chunks::<TRADE_WORDS>().0 {
+        into.push(read_trade(trade)?);
+    }
+    Ok(())
+}
+
+fn time(word: u64) -> Result<Timestamp, AbiError> {
+    let raw = word as i64;
+    Timestamp::from_timestamp_micros(raw).ok_or(AbiError::BadTimestamp(raw))
+}
+
+/// Reads a payload as words, in place.
+fn words(payload: &[u8]) -> Result<&[u64], AbiError> {
+    if !(payload.as_ptr() as usize).is_multiple_of(BUFFER_ALIGN) {
+        return Err(AbiError::Misaligned);
+    }
+    if !payload.len().is_multiple_of(WORD) {
+        return Err(AbiError::LengthMismatch {
+            expected: payload.len().next_multiple_of(WORD),
+            actual: payload.len(),
+        });
+    }
+    // SAFETY: the pointer is 8-aligned and the length a whole number of words, both checked above,
+    // and every bit pattern is a `u64`.
+    Ok(unsafe { std::slice::from_raw_parts(payload.as_ptr().cast::<u64>(), payload.len() / WORD) })
+}
+
+fn floats(words: &[u64]) -> &[f64] {
+    // SAFETY: `f64` has the size and alignment of `u64`, and every bit pattern is an `f64`.
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<f64>(), words.len()) }
+}
+
+/// Splits a frame into its header and its arrays, in place.
+fn open<'a, T: Deserialize<'a>>(payload: &'a [u8]) -> Result<(T, Vec<&'a [u64]>), AbiError> {
+    let words = words(payload)?;
+    let Some((&header_len, rest)) = words.split_first() else {
+        return Err(AbiError::LengthMismatch { expected: WORD, actual: 0 });
+    };
+    let header_len = header_len as usize;
+    let header_words = header_len.div_ceil(WORD);
+    if header_words > rest.len() {
+        return Err(AbiError::LengthMismatch {
+            expected: WORD.saturating_add(header_len),
+            actual: payload.len(),
+        });
+    }
+    let (header, mut rest) = rest.split_at(header_words);
+    // SAFETY: the header's words hold at least `header_len` bytes, checked above.
+    let json = unsafe { std::slice::from_raw_parts(header.as_ptr().cast::<u8>(), header_len) };
+    let header: Header<T> = serde_json::from_slice(json).map_err(|error| AbiError::BadHeader(error.to_string()))?;
+
+    let described = header.arrays.iter().try_fold(0usize, |sum, len| sum.checked_add(*len));
+    if described != Some(rest.len()) {
+        return Err(AbiError::LengthMismatch {
+            expected: described.unwrap_or(usize::MAX).saturating_mul(WORD),
+            actual: rest.len() * WORD,
+        });
+    }
+    let mut arrays = Vec::with_capacity(header.arrays.len());
+    for len in header.arrays {
+        let (array, tail) = rest.split_at(len);
+        arrays.push(array);
+        rest = tail;
+    }
+    Ok((header.body, arrays))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The requests.
+
+/// A [`Context`] as it crosses, owning what the context borrows.
+#[derive(Serialize, Deserialize)]
+struct ContextBody {
+    periods_per_year: f64,
+    confidence: f64,
+    parameters: Json,
+    seed: u64,
+    run: RunFacts,
+}
+
+impl ContextBody {
+    fn of(context: &Context<'_>) -> Self {
+        Self {
+            periods_per_year: context.periods_per_year,
+            confidence: context.confidence,
+            parameters: context.parameters.clone(),
+            seed: context.seed,
+            run: context.run.clone(),
+        }
+    }
+
+    fn context(&self) -> Context<'_> {
+        Context {
+            periods_per_year: self.periods_per_year,
+            confidence: self.confidence,
+            parameters: &self.parameters,
+            seed: self.seed,
+            run: &self.run,
+        }
+    }
+}
+
+/// The header of every request: the context, and what each array is.
+///
+/// The arrays are named so that a host may add one without a plugin built before it misreading the
+/// rest: a name the plugin does not know is skipped.
+#[derive(Serialize, Deserialize)]
+struct Request {
+    context: ContextBody,
+    inputs: Vec<String>,
+    /// How many configurations were tried. Present for a tool across runs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    count: Option<u64>,
+    /// The candidate chosen, by its position among the `returns` arrays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected: Option<usize>,
+}
+
+const TIMESTAMPS: &str = "timestamps";
+const PERIOD_ENDS: &str = "period_ends";
+const EQUITY: &str = "equity";
+const DRAWDOWN: &str = "drawdown";
+const RETURNS: &str = "returns";
+const LOG_RETURNS: &str = "log_returns";
+const BENCHMARK: &str = "benchmark";
+const RISK_FREE: &str = "risk_free";
+const TRADES: &str = "trades";
+
+/// The payload of [`Method::ToolCompute`] for a tool at the point `after_run`. The host's half.
+pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Frame, AbiError> {
+    let mut writer = Writer::default();
+    let mut names = vec![TIMESTAMPS.to_owned()];
+    writer.times(inputs.timestamps);
+    if let Some(period_ends) = inputs.period_ends {
+        names.push(PERIOD_ENDS.to_owned());
+        writer.times(period_ends);
+    }
+    let series = [
+        (EQUITY, inputs.equity),
+        (DRAWDOWN, inputs.drawdown),
+        (RETURNS, inputs.returns),
+        (LOG_RETURNS, inputs.log_returns),
+        (BENCHMARK, inputs.benchmark),
+        (RISK_FREE, inputs.risk_free),
+    ];
+    for (name, values) in series {
+        if let Some(values) = values {
+            names.push(name.to_owned());
+            writer.floats(values);
+        }
+    }
+    if let Some(trades) = inputs.trades {
+        names.push(TRADES.to_owned());
+        writer.trades(trades);
+    }
+    writer.finish(Request {
+        context: ContextBody::of(context),
+        inputs: names,
+        count: None,
+        selected: None,
+    })
+}
+
+/// The payload of [`Method::ToolCompute`] for a tool at the point `across_runs`. The host's half.
+pub fn encode_candidates(candidates: &Candidates<'_>, context: &Context<'_>) -> Result<Frame, AbiError> {
+    let mut writer = Writer::default();
+    let mut names = Vec::with_capacity(candidates.returns.len() + 2);
+    for returns in &candidates.returns {
+        names.push(RETURNS.to_owned());
+        writer.floats(returns);
+    }
+    if !candidates.period_ends.is_empty() {
+        names.push(PERIOD_ENDS.to_owned());
+        writer.times(candidates.period_ends);
+    }
+    if !candidates.risk_free.is_empty() {
+        names.push(RISK_FREE.to_owned());
+        writer.floats(candidates.risk_free);
+    }
+    writer.finish(Request {
+        context: ContextBody::of(context),
+        inputs: names,
+        count: Some(candidates.count),
+        selected: candidates.selected,
+    })
+}
+
+/// The payload of [`Method::ToolBegin`]: the context alone. The host's half.
+pub fn encode_begin(context: &Context<'_>) -> Result<Frame, AbiError> {
+    Writer::default().finish(Request {
+        context: ContextBody::of(context),
+        inputs: Vec::new(),
+        count: None,
+        selected: None,
+    })
+}
+
+/// The payload of [`Method::ToolStep`]: one bar after another, with no header.
+///
+/// A batch rather than a bar, because a per-bar tool is run by replaying a stored run and a call
+/// across the waist for each of a million bars would cost more than the tool. The host chooses the
+/// size, and sends a batch of one where it wants to read after each bar. The tool cannot tell: its
+/// `step` is called once for each bar either way.
+///
+/// The host keeps one and [`clear`](Self::clear)s it, so that a replay allocates for its first
+/// batch only.
+#[derive(Debug, Clone, Default)]
+pub struct BarBatch {
+    words: Vec<u64>,
+    bars: usize,
+}
+
+impl BarBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bar: &Bar<'_>) {
+        let mut flags = 0;
+        let mut closed = |declared: u64, present: u64, value: Option<Option<f64>>| match value {
+            Some(Some(value)) => {
+                flags |= declared | present;
+                value
+            }
+            Some(None) => {
+                flags |= declared;
+                0.0
+            }
+            None => 0.0,
+        };
+        let period_return = closed(BAR_RETURN, BAR_RETURN_CLOSED, bar.period_return);
+        let period_log_return = closed(BAR_LOG_RETURN, BAR_LOG_RETURN_CLOSED, bar.period_log_return);
+        let period_benchmark = closed(BAR_BENCHMARK, BAR_BENCHMARK_CLOSED, bar.period_benchmark);
+        let period_risk_free = closed(BAR_RISK_FREE, BAR_RISK_FREE_CLOSED, bar.period_risk_free);
+        if bar.equity.is_some() {
+            flags |= BAR_EQUITY;
+        }
+        if bar.drawdown.is_some() {
+            flags |= BAR_DRAWDOWN;
+        }
+        if bar.trades.is_some() {
+            flags |= BAR_TRADES;
+        }
+        let trades = bar.trades.unwrap_or(&[]);
+
+        self.words.push(bar.index as u64);
+        self.words.push(bar.timestamp.timestamp_micros() as u64);
+        self.words.push(flags);
+        self.words.push(bar.equity.unwrap_or(0.0).to_bits());
+        self.words.push(bar.drawdown.unwrap_or(0.0).to_bits());
+        self.words.push(period_return.to_bits());
+        self.words.push(period_log_return.to_bits());
+        self.words.push(period_benchmark.to_bits());
+        self.words.push(period_risk_free.to_bits());
+        self.words.push(trades.len() as u64);
+        for trade in trades {
+            push_trade(&mut self.words, trade);
+        }
+        self.bars += 1;
+    }
+
+    /// How many bars the batch holds.
+    pub fn len(&self) -> usize {
+        self.bars
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bars == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.words.clear();
+        self.bars = 0;
+    }
+
+    /// The bytes to hand across, which start on an 8-byte boundary.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: as `Frame::as_bytes`.
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.words.len() * WORD) }
+    }
+}
+
+/// Feeds every bar of a batch to `step`, in order.
+fn each_bar(payload: &[u8], trades: &mut Vec<Trade>, mut step: impl FnMut(&Bar<'_>)) -> Result<(), AbiError> {
+    let mut rest = words(payload)?;
+    let short = |rest: &[u64], needed: usize| AbiError::LengthMismatch {
+        expected: payload.len() + (needed - rest.len()) * WORD,
+        actual: payload.len(),
+    };
+    while !rest.is_empty() {
+        if rest.len() < BAR_WORDS {
+            return Err(short(rest, BAR_WORDS));
+        }
+        let (head, tail) = rest.split_at(BAR_WORDS);
+        let trade_words = (head[9] as usize).saturating_mul(TRADE_WORDS);
+        if tail.len() < trade_words {
+            return Err(short(tail, trade_words));
+        }
+        let (raw_trades, tail) = tail.split_at(trade_words);
+        rest = tail;
+
+        let flags = head[2];
+        let closed = |present: u64, word: u64| (flags & present != 0).then(|| f64::from_bits(word));
+        let mut bar = Bar::new(head[0] as usize, time(head[1])?);
+        if flags & BAR_EQUITY != 0 {
+            bar = bar.with_equity(f64::from_bits(head[3]));
+        }
+        if flags & BAR_DRAWDOWN != 0 {
+            bar = bar.with_drawdown(f64::from_bits(head[4]));
+        }
+        if flags & BAR_RETURN != 0 {
+            bar = bar.with_period_return(closed(BAR_RETURN_CLOSED, head[5]));
+        }
+        if flags & BAR_LOG_RETURN != 0 {
+            bar = bar.with_period_log_return(closed(BAR_LOG_RETURN_CLOSED, head[6]));
+        }
+        if flags & BAR_BENCHMARK != 0 {
+            bar = bar.with_period_benchmark(closed(BAR_BENCHMARK_CLOSED, head[7]));
+        }
+        if flags & BAR_RISK_FREE != 0 {
+            bar = bar.with_period_risk_free(closed(BAR_RISK_FREE_CLOSED, head[8]));
+        }
+        if flags & BAR_TRADES != 0 {
+            read_trades(raw_trades, trades)?;
+            step(&bar.with_trades(trades));
+        } else {
+            step(&bar);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// The outputs.
+
+/// One output as the header describes it. Its numbers are in the arrays, taken in the order of the
+/// entries: one word for a scalar, four for an interval, one array for a series, one for each
+/// number or time column of a table, and two for a distribution.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Entry {
+    Scalar { name: String },
+    Interval { name: String, method: String },
+    Series { name: String },
+    Table { name: String, columns: Vec<ColumnEntry> },
+    Distribution { name: String, marks: Vec<String> },
+    Undefined { name: String, reason: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ColumnEntry {
+    Number {
+        name: String,
+    },
+    Time {
+        name: String,
+    },
+    /// Text has no array: the cells are here.
+    Text {
+        name: String,
+        cells: Vec<String>,
+    },
+}
+
+/// The reply of [`Method::ToolCompute`] and [`Method::ToolRead`]. The plugin's half.
+///
+/// Nothing is checked here. What a tool returned crosses as it is, a scalar that is not finite
+/// included, so that the host is the one place that holds a result against the declaration.
+pub fn encode_outputs(outputs: &Outputs) -> Result<Frame, AbiError> {
+    let mut writer = Writer::default();
+    let mut entries = Vec::with_capacity(outputs.entries().len());
+    for (name, value) in outputs.entries() {
+        let name = name.clone();
+        entries.push(match value {
+            Value::Scalar(number) => {
+                writer.floats(&[*number]);
+                Entry::Scalar { name }
+            }
+            Value::Interval(interval) => {
+                writer.floats(&[interval.estimate, interval.lower, interval.upper, interval.level]);
+                Entry::Interval {
+                    name,
+                    method: interval.method.clone(),
+                }
+            }
+            Value::Series(values) => {
+                writer.floats(values);
+                Entry::Series { name }
+            }
+            Value::Table(table) => {
+                let mut columns = Vec::with_capacity(table.columns().len());
+                for (column, cells) in table.columns() {
+                    let name = column.clone();
+                    columns.push(match cells {
+                        Column::Numbers(cells) => {
+                            writer.floats(cells);
+                            ColumnEntry::Number { name }
+                        }
+                        Column::Times(cells) => {
+                            writer.times(cells);
+                            ColumnEntry::Time { name }
+                        }
+                        Column::Text(cells) => ColumnEntry::Text { name, cells: cells.clone() },
+                    });
+                }
+                Entry::Table { name, columns }
+            }
+            Value::Distribution(distribution) => {
+                writer.floats(&distribution.sample);
+                let values: Vec<f64> = distribution.marks.iter().map(|mark| mark.value).collect();
+                writer.floats(&values);
+                Entry::Distribution {
+                    name,
+                    marks: distribution.marks.iter().map(|mark| mark.label.clone()).collect(),
+                }
+            }
+            Value::Undefined(reason) => Entry::Undefined {
+                name,
+                reason: reason.clone(),
+            },
+        });
+    }
+    writer.finish(entries)
+}
+
+/// Reads the reply [`encode_outputs`] wrote. The host's half.
+///
+/// The buffer must be 8-aligned, which the [`AlignedBuffer`](crate::abi::frame::AlignedBuffer) a
+/// host holds is.
+pub fn decode_outputs(payload: &[u8]) -> Result<Outputs, AbiError> {
+    let (entries, arrays): (Vec<Entry>, _) = open(payload)?;
+    let mut arrays = arrays.into_iter();
+    let mut next = |words: Option<usize>| -> Result<&[u64], AbiError> {
+        let array = arrays
+            .next()
+            .ok_or(AbiError::BadHeader("the header describes fewer arrays than its outputs need".to_owned()))?;
+        match words {
+            Some(expected) if array.len() != expected => Err(AbiError::LengthMismatch {
+                expected: expected * WORD,
+                actual: array.len() * WORD,
+            }),
+            _ => Ok(array),
+        }
+    };
+
+    let mut outputs = Outputs::new();
+    for entry in entries {
+        match entry {
+            Entry::Scalar { name } => outputs.scalar(name, f64::from_bits(next(Some(1))?[0])),
+            Entry::Interval { name, method } => {
+                let numbers = floats(next(Some(4))?);
+                outputs.interval(
+                    name,
+                    IntervalEstimate {
+                        estimate: numbers[0],
+                        lower: numbers[1],
+                        upper: numbers[2],
+                        level: numbers[3],
+                        method,
+                    },
+                );
+            }
+            Entry::Series { name } => outputs.series(name, floats(next(None)?).to_vec()),
+            Entry::Table { name, columns } => {
+                let mut table = Table::new();
+                for column in columns {
+                    table = match column {
+                        ColumnEntry::Number { name } => table.numbers(name, floats(next(None)?).to_vec()),
+                        ColumnEntry::Time { name } => {
+                            let stamps = next(None)?.iter().map(|word| time(*word)).collect::<Result<Vec<_>, _>>()?;
+                            table.times(name, stamps)
+                        }
+                        ColumnEntry::Text { name, cells } => table.text(name, cells),
+                    };
+                }
+                outputs.table(name, table);
+            }
+            Entry::Distribution { name, marks } => {
+                let mut distribution = Distribution::new(floats(next(None)?).to_vec());
+                let values = floats(next(Some(marks.len()))?);
+                for (label, value) in marks.into_iter().zip(values) {
+                    distribution = distribution.mark(label, *value);
+                }
+                outputs.distribution(name, distribution);
+            }
+            Entry::Undefined { name, reason } => outputs.undefined(name, reason),
+        }
+    }
+    Ok(outputs)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The plugin's side of the calls.
+
+/// The computation of one tool, by its point.
+pub enum ToolKind {
+    AfterRun(Box<dyn AfterRun>),
+    PerBar(Box<dyn PerBar>),
+    AcrossRuns(Box<dyn AcrossRuns>),
+}
+
+/// Stamps decoded from the words they crossed as, kept between calls.
+///
+/// A resampling host calls `compute` thousands of times with the same stamps and different
+/// returns. Comparing the words with the last call's is a pass over memory; converting them again
+/// is a division for each. The series of numbers need no such care, since they are read in place.
+#[derive(Default)]
+struct Stamps {
+    raw: Vec<u64>,
+    decoded: Vec<Timestamp>,
+}
+
+impl Stamps {
+    fn set(&mut self, raw: &[u64]) -> Result<(), AbiError> {
+        if self.raw == raw {
+            return Ok(());
+        }
+        // Emptied first, so that a stamp that cannot be read leaves no pair that disagrees.
+        self.raw.clear();
+        self.decoded.clear();
+        for word in raw {
+            self.decoded.push(time(*word)?);
+        }
+        self.raw.extend_from_slice(raw);
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.raw.clear();
+        self.decoded.clear();
+    }
+}
+
+/// One live tool instance, and what its calls reuse.
+///
+/// `repr(C)` so that the magic word is the first word, which is where
+/// [`call`](crate::abi::plugin::call) reads it before it knows which kind of instance it holds.
+#[repr(C)]
+pub struct ToolInstance {
+    magic: u64,
+    tool: ToolKind,
+    timestamps: Stamps,
+    period_ends: Stamps,
+    trades: Vec<Trade>,
+}
+
+/// Takes ownership of a constructed tool and returns the handle the host will address it by.
+///
+/// A tool takes neither the parameters nor the seed `nt_instance_new` carries: both reach it in the
+/// [`Context`] of each call, because one instance serves every step of a pipeline that uses the
+/// tool with whatever parameters that step has.
+pub fn install(tool: ToolKind) -> u64 {
+    let instance = Box::new(ToolInstance {
+        magic: MAGIC,
+        tool,
+        timestamps: Stamps::default(),
+        period_ends: Stamps::default(),
+        trades: Vec::new(),
+    });
+    Box::into_raw(instance) as u64
+}
+
+/// Drops the instance a handle names.
+///
+/// # Safety
+///
+/// `handle` must be one [`install`] returned, whose magic word the caller has read, and that has not
+/// been freed.
+pub(crate) unsafe fn free(handle: u64) -> i32 {
+    let instance = unsafe { &mut *(handle as *mut ToolInstance) };
+    instance.magic = 0;
+    drop(unsafe { Box::from_raw(handle as *mut ToolInstance) });
+    Status::Ok.as_raw()
+}
+
+/// Dispatches one call on a tool instance.
+///
+/// A method the instance's point does not have is [`Status::UnknownMethod`], as an algorithm's
+/// method is: the host asked for something this instance cannot do, which is its mistake and not a
+/// fault here.
+///
+/// # Safety
+///
+/// `handle` must be a live tool handle, and `out` and `out_len` as for
+/// [`write_out`](crate::abi::plugin::write_out).
+pub(crate) unsafe fn call(handle: u64, method: Method, payload: &[u8], out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
+    let instance = unsafe { &mut *(handle as *mut ToolInstance) };
+    let ToolInstance {
+        tool,
+        timestamps,
+        period_ends,
+        trades,
+        ..
+    } = instance;
+
+    let result = match (method, tool) {
+        (Method::ToolCompute, ToolKind::AfterRun(tool)) => after_run(tool.as_ref(), payload, timestamps, period_ends, trades),
+        (Method::ToolCompute, ToolKind::AcrossRuns(tool)) => across_runs(tool.as_ref(), payload, period_ends),
+        (Method::ToolBegin, ToolKind::PerBar(tool)) => match open::<Request>(payload) {
+            Ok((request, _)) => tool.begin(&request.context.context()).map(|()| None).map_err(Failure::Refused),
+            Err(error) => Err(Failure::Input(error)),
+        },
+        (Method::ToolStep, ToolKind::PerBar(tool)) => each_bar(payload, trades, |bar| tool.step(bar)).map(|()| None).map_err(Failure::Input),
+        (Method::ToolRead, ToolKind::PerBar(tool)) => Ok(Some(tool.read())),
+        _ => return Status::UnknownMethod.as_raw(),
+    };
+
+    match result {
+        Ok(None) => unsafe { write_out(&[], out, capacity, out_len) },
+        Ok(Some(outputs)) => match encode_outputs(&outputs) {
+            Ok(frame) => unsafe { write_out(frame.as_bytes(), out, capacity, out_len) },
+            Err(_) => Status::Internal.as_raw(),
+        },
+        Err(Failure::Refused(refusal)) => unsafe { refuse(refusal.message(), out, capacity, out_len) },
+        // The reason goes out as the payload, for the host's log. The status is what the host acts on.
+        Err(Failure::Input(error)) => match unsafe { write_out(error.to_string().as_bytes(), out, capacity, out_len) } {
+            code if code == Status::Ok.as_raw() => Status::InvalidInput.as_raw(),
+            code => code,
+        },
+    }
+}
+
+enum Failure {
+    Refused(crate::analysis::Refusal),
+    Input(AbiError),
+}
+
+fn after_run(
+    tool: &dyn AfterRun,
+    payload: &[u8],
+    timestamps: &mut Stamps,
+    period_ends: &mut Stamps,
+    trades: &mut Vec<Trade>,
+) -> Result<Option<Outputs>, Failure> {
+    let (request, arrays): (Request, _) = open(payload).map_err(Failure::Input)?;
+    if request.inputs.len() != arrays.len() {
+        return Err(Failure::Input(AbiError::BadHeader(
+            "the header names a different number of arrays than it measures".to_owned(),
+        )));
+    }
+
+    let mut series: [Option<&[f64]>; 6] = [None; 6];
+    let (mut has_stamps, mut has_period_ends, mut has_trades) = (false, false, false);
+    for (name, array) in request.inputs.iter().zip(arrays) {
+        match name.as_str() {
+            TIMESTAMPS => {
+                timestamps.set(array).map_err(Failure::Input)?;
+                has_stamps = true;
+            }
+            PERIOD_ENDS => {
+                period_ends.set(array).map_err(Failure::Input)?;
+                has_period_ends = true;
+            }
+            EQUITY => series[0] = Some(floats(array)),
+            DRAWDOWN => series[1] = Some(floats(array)),
+            RETURNS => series[2] = Some(floats(array)),
+            LOG_RETURNS => series[3] = Some(floats(array)),
+            BENCHMARK => series[4] = Some(floats(array)),
+            RISK_FREE => series[5] = Some(floats(array)),
+            TRADES => {
+                read_trades(array, trades).map_err(Failure::Input)?;
+                has_trades = true;
+            }
+            // An input a later host hands over and this build has no name for.
+            _ => {}
+        }
+    }
+    if !has_stamps {
+        timestamps.clear();
+    }
+
+    let mut inputs = Inputs::new(&timestamps.decoded);
+    if has_period_ends {
+        inputs = inputs.with_period_ends(&period_ends.decoded);
+    }
+    if let Some(equity) = series[0] {
+        inputs = inputs.with_equity(equity);
+    }
+    if let Some(drawdown) = series[1] {
+        inputs = inputs.with_drawdown(drawdown);
+    }
+    if let Some(returns) = series[2] {
+        inputs = inputs.with_returns(returns);
+    }
+    if let Some(log_returns) = series[3] {
+        inputs = inputs.with_log_returns(log_returns);
+    }
+    if let Some(benchmark) = series[4] {
+        inputs = inputs.with_benchmark(benchmark);
+    }
+    if let Some(risk_free) = series[5] {
+        inputs = inputs.with_risk_free(risk_free);
+    }
+    if has_trades {
+        inputs = inputs.with_trades(trades);
+    }
+
+    tool.compute(&inputs, &request.context.context()).map(Some).map_err(Failure::Refused)
+}
+
+fn across_runs(tool: &dyn AcrossRuns, payload: &[u8], period_ends: &mut Stamps) -> Result<Option<Outputs>, Failure> {
+    let (request, arrays): (Request, _) = open(payload).map_err(Failure::Input)?;
+    if request.inputs.len() != arrays.len() {
+        return Err(Failure::Input(AbiError::BadHeader(
+            "the header names a different number of arrays than it measures".to_owned(),
+        )));
+    }
+
+    let mut returns = Vec::new();
+    let mut risk_free: &[f64] = &[];
+    let mut has_period_ends = false;
+    for (name, array) in request.inputs.iter().zip(arrays) {
+        match name.as_str() {
+            RETURNS => returns.push(floats(array)),
+            RISK_FREE => risk_free = floats(array),
+            PERIOD_ENDS => {
+                period_ends.set(array).map_err(Failure::Input)?;
+                has_period_ends = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_period_ends {
+        period_ends.clear();
+    }
+
+    let mut candidates = Candidates::new(request.count.unwrap_or(returns.len() as u64), returns)
+        .with_period_ends(&period_ends.decoded)
+        .with_risk_free(risk_free);
+    if let Some(selected) = request.selected {
+        candidates = candidates.with_selected(selected);
+    }
+    tool.compute(&candidates, &request.context.context()).map(Some).map_err(Failure::Refused)
+}

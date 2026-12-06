@@ -35,6 +35,12 @@
 //! not associative, and the run would stop being reproducible with nothing in the strategy being
 //! wrong.
 //!
+//! # Analysis tools
+//!
+//! A library may publish analysis tools beside its algorithms, or instead of them. They share the
+//! symbols, the handle and the buffer protocol, and have four method tags and a payload of their
+//! own, described in [`tool`].
+//!
 //! The design and its reasoning are `doc/10. algorithm-plugins.md` in the engine repository.
 
 pub mod export;
@@ -45,6 +51,7 @@ pub mod method;
 pub mod plugin;
 pub mod record;
 pub mod status;
+pub mod tool;
 
 pub use frame::{FillsHeader, StepReplyHeader, StepRequestHeader};
 pub use manifest::Manifest;

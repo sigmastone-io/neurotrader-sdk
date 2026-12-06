@@ -62,11 +62,15 @@
 //!
 //! # What is not here
 //!
-//! The types cross no library boundary yet. [`Manifest::tools`](crate::abi::Manifest::tools) lets a
-//! library list its tools, but there is no method tag that calls one and
-//! [`export_algorithms!`](crate::export_algorithms) publishes none; a tool is compiled into the host
-//! for now. Of the input vocabulary, `fills`, `prices`, `signal` and `positions` can be declared and
-//! are not yet handed over, so a host reports a tool that declares one as not computable.
+//! Of the input vocabulary, `fills`, `prices`, `signal` and `positions` can be declared and are not
+//! yet handed over, so a host reports a tool that declares one as not computable.
+//!
+//! # A tool in a plugin
+//!
+//! The tools that ship with the product are compiled into the host. An author's tool is published
+//! by a plugin library with [`export_plugin!`](crate::export_plugin), listed in
+//! [`Manifest::tools`](crate::abi::Manifest::tools), and called across the library boundary as
+//! [`abi::tool`](crate::abi::tool) describes. Nothing in a tool's code differs between the two.
 
 pub mod context;
 pub mod definition;

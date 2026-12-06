@@ -29,6 +29,8 @@ use crate::abi::manifest::Manifest;
 use crate::abi::method::Method;
 use crate::abi::record::{AbiError, NtAction};
 use crate::abi::status::Status;
+use crate::abi::tool;
+use crate::analysis::{ToolDefinition, ToolId};
 use crate::quant::OHLC;
 use crate::quant::algorithm::{Adapter, AlgorithmId, Definition};
 use crate::trading::{AccountView, Holding, Order};
@@ -43,6 +45,10 @@ const MAGIC: u64 = 0x4e54_5f49_4e53_5401;
 /// is calling takes maps and slices; rebuilding those from scratch each time would allocate several
 /// times per candle for containers whose capacity never really changes. They are cleared and refilled
 /// instead, which keeps the capacity and leaves the hot path allocating nothing.
+///
+/// `repr(C)` so that the magic word is the first word. A handle may name a
+/// [tool instance](tool::ToolInstance) instead, and the word is read before it is known which.
+#[repr(C)]
 pub struct Instance {
     magic: u64,
     adapter: Box<dyn Adapter>,
@@ -103,6 +109,16 @@ unsafe fn borrow<'a>(handle: u64) -> Result<&'a mut Instance, Status> {
     Ok(instance)
 }
 
+/// Whether a handle names a tool instance and not an algorithm's.
+///
+/// # Safety
+///
+/// As [`borrow`]. Both kinds of instance are `repr(C)` with the magic word first, so reading that
+/// one word is sound whichever the handle names.
+unsafe fn is_tool(handle: u64) -> bool {
+    handle != 0 && unsafe { *(handle as *const u64) } == tool::MAGIC
+}
+
 /// Drops the instance a handle names.
 ///
 /// The magic word is cleared first, so that a second free of the same handle is refused rather than
@@ -113,6 +129,9 @@ unsafe fn borrow<'a>(handle: u64) -> Result<&'a mut Instance, Status> {
 /// As [`borrow`].
 pub unsafe fn free(handle: u64) -> i32 {
     guard(|| {
+        if unsafe { is_tool(handle) } {
+            return unsafe { tool::free(handle) };
+        }
         let instance = match unsafe { borrow(handle) } {
             Ok(instance) => instance,
             Err(status) => return status.as_raw(),
@@ -169,10 +188,54 @@ pub unsafe fn write_out(payload: &[u8], out: *mut u8, capacity: usize, out_len: 
 ///
 /// As [`write_out`].
 pub unsafe fn manifest(name: &str, algorithms: Vec<Definition>, out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
-    guard(|| match serde_json::to_vec(&Manifest::new(name, algorithms)) {
+    unsafe { manifest_with_tools(name, algorithms, Vec::new(), out, capacity, out_len) }
+}
+
+/// The same, for a library that publishes analysis tools as well, or only tools.
+///
+/// # Safety
+///
+/// As [`write_out`].
+pub unsafe fn manifest_with_tools(
+    name: &str,
+    algorithms: Vec<Definition>,
+    tools: Vec<ToolDefinition>,
+    out: *mut u8,
+    capacity: usize,
+    out_len: *mut usize,
+) -> i32 {
+    guard(|| match serde_json::to_vec(&Manifest::new(name, algorithms).with_tools(tools)) {
         Ok(json) => unsafe { write_out(&json, out, capacity, out_len) },
         Err(_) => Status::Internal.as_raw(),
     })
+}
+
+/// The 16 raw bytes `nt_instance_new` names what it wants by, before it is known whether they name
+/// an algorithm or a tool.
+pub type RawId = [u8; 16];
+
+/// Reads the id `nt_instance_new` was given.
+///
+/// # Safety
+///
+/// `id` must be valid for 16 bytes.
+pub unsafe fn read_raw_id(id: *const u8) -> Result<RawId, Status> {
+    if id.is_null() {
+        return Err(Status::InvalidInput);
+    }
+    let mut raw = [0u8; 16];
+    unsafe { std::ptr::copy_nonoverlapping(id, raw.as_mut_ptr(), 16) };
+    Ok(raw)
+}
+
+/// Whether the bytes name this algorithm.
+pub fn names_algorithm(raw: &RawId, id: &AlgorithmId) -> bool {
+    AlgorithmId::from(uuid::Uuid::from_bytes(*raw)) == *id
+}
+
+/// Whether the bytes name this tool.
+pub fn names_tool(raw: &RawId, id: &ToolId) -> bool {
+    ToolId::from(uuid::Uuid::from_bytes(*raw)) == *id
 }
 
 /// Reads the 16 raw bytes `nt_instance_new` names its algorithm by.
@@ -228,6 +291,12 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
         let Some(method) = Method::from_raw(method) else {
             return Status::UnknownMethod.as_raw();
         };
+        if unsafe { is_tool(handle) } {
+            return match unsafe { input(in_ptr, in_len) } {
+                Ok(payload) => unsafe { tool::call(handle, method, payload, out, capacity, out_len) },
+                Err(status) => status.as_raw(),
+            };
+        }
         let instance = match unsafe { borrow(handle) } {
             Ok(instance) => instance,
             Err(status) => return status.as_raw(),
@@ -276,6 +345,9 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
                     Err(error) => unsafe { refuse(&error.to_string(), out, capacity, out_len) },
                 }
             }
+            // A tool's method on an algorithm's instance: the host asked for what this instance
+            // cannot do.
+            Method::ToolCompute | Method::ToolBegin | Method::ToolStep | Method::ToolRead => Status::UnknownMethod.as_raw(),
         }
     })
 }
@@ -289,7 +361,7 @@ fn tickers(payload: &[u8]) -> Result<Vec<Ticker>, Status> {
 /// # Safety
 ///
 /// As [`write_out`].
-unsafe fn refuse(message: &str, out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
+pub(crate) unsafe fn refuse(message: &str, out: *mut u8, capacity: usize, out_len: *mut usize) -> i32 {
     match unsafe { write_out(message.as_bytes(), out, capacity, out_len) } {
         // The refusal is the answer, so a successfully written message is still a refusal. A buffer
         // too small to hold it stays `BufferTooSmall`: the host will grow and ask again, and get the

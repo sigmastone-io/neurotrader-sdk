@@ -3,6 +3,7 @@
 
 //! What every tool is handed beside its inputs, and how it declines.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -17,7 +18,7 @@ use neurotrader_market_data::AssetId;
 const SECONDS_PER_YEAR: f64 = 365.25 * 86_400.0;
 
 /// The facts of the run a tool is computing over.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RunFacts {
     /// The interval of the run's bars.
     pub interval: Interval,

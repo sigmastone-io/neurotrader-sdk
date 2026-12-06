@@ -1,0 +1,557 @@
+// SPDX-FileCopyrightText: 2026 Sigmastone OÜ
+// SPDX-License-Identifier: MPL-2.0
+
+//! Analysis tools through the generated exports, driven the way the engine will drive them.
+//!
+//! `export_plugin!` is expanded here with tools and no algorithm, which is the library
+//! `tests/export.rs` does not cover: the one whose `algorithms` section is absent. The calls go
+//! through the same `extern "C"` functions, over 8-aligned buffers, with the frames a host encodes.
+
+use chrono::{Duration, TimeZone, Utc};
+use neurotrader_market_data::AssetId;
+use serde_json::{Value as Json, json};
+use uuid::Uuid;
+
+use neurotrader_sdk::abi::frame::AlignedBuffer;
+use neurotrader_sdk::abi::tool::{self, BarBatch};
+use neurotrader_sdk::abi::{Manifest, Method, Status};
+use neurotrader_sdk::analysis::{
+    AcrossRuns, AfterRun, Bar, Candidates, ColumnDeclaration, ColumnType, Context, Distribution, Group, Input, Inputs, IntervalEstimate,
+    OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, RunFacts, Table, ToolDefinition, ToolId, Trade, Unit, Value,
+};
+use neurotrader_sdk::quant::{Interval, Timestamp};
+
+const SUMMARY_ID: u128 = 0x5101;
+const RUNNING_ID: u128 = 0x5102;
+const SPREAD_ID: u128 = 0x5103;
+
+fn output(name: &str, kind: OutputType) -> OutputDeclaration {
+    OutputDeclaration {
+        name: name.to_owned(),
+        label: name.to_owned(),
+        kind,
+        unit: Unit::None,
+        better: None,
+        headline: None,
+        columns: Vec::new(),
+    }
+}
+
+fn definition(id: u128, name: &str, point: Point, inputs: Vec<Input>, outputs: Vec<OutputDeclaration>) -> ToolDefinition {
+    ToolDefinition {
+        id: ToolId::from(Uuid::from_u128(id)),
+        name: name.to_owned(),
+        description: "A tool of the test suite.".to_owned(),
+        group: Group::Custom,
+        point,
+        inputs,
+        conventions: Vec::new(),
+        parameter_schema: None,
+        outputs,
+        resamplable: None,
+    }
+}
+
+/// A tool at the point `after_run` that returns one output of every type, each built from a
+/// different input, so that an input that crossed wrongly shows in some output.
+struct Summary;
+
+impl Summary {
+    fn definition() -> ToolDefinition {
+        let trades = OutputDeclaration {
+            columns: vec![
+                ColumnDeclaration {
+                    name: "closed_at".to_owned(),
+                    label: "Closed".to_owned(),
+                    kind: ColumnType::Time,
+                    unit: Unit::None,
+                },
+                ColumnDeclaration {
+                    name: "side".to_owned(),
+                    label: "Side".to_owned(),
+                    kind: ColumnType::Text,
+                    unit: Unit::None,
+                },
+                ColumnDeclaration {
+                    name: "pnl".to_owned(),
+                    label: "Profit".to_owned(),
+                    kind: ColumnType::Number,
+                    unit: Unit::Currency,
+                },
+            ],
+            ..output("trades", OutputType::Table)
+        };
+        definition(
+            SUMMARY_ID,
+            "Summary",
+            Point::AfterRun,
+            vec![Input::Equity, Input::Returns, Input::Trades],
+            vec![
+                output("sum", OutputType::Scalar),
+                output("scaled", OutputType::Scalar),
+                output("span", OutputType::Interval),
+                output("doubled", OutputType::Series),
+                trades,
+                output("sample", OutputType::Distribution),
+                output("ratio", OutputType::Scalar),
+            ],
+        )
+    }
+
+    fn new() -> Self {
+        Summary
+    }
+}
+
+impl AfterRun for Summary {
+    fn compute(&self, inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Outputs, Refusal> {
+        let scale = context.number("scale")?;
+        let returns = inputs.returns();
+        let mut outputs = Outputs::new();
+        outputs.scalar("sum", returns.iter().sum());
+        outputs.scalar("scaled", scale * context.seed as f64 * context.periods_per_year);
+        outputs.interval(
+            "span",
+            IntervalEstimate {
+                estimate: 0.0,
+                lower: returns.iter().copied().fold(f64::INFINITY, f64::min),
+                upper: returns.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                level: context.confidence,
+                method: "range".to_owned(),
+            },
+        );
+        // `NaN` on the first bar, which a series may hold and JSON could not carry.
+        let mut doubled: Vec<f64> = inputs.equity().iter().map(|equity| equity * 2.0).collect();
+        doubled[0] = f64::NAN;
+        outputs.series("doubled", doubled);
+        let trades = inputs.trades();
+        outputs.table(
+            "trades",
+            Table::new()
+                .times("closed_at", trades.iter().map(|trade| trade.closed_at).collect())
+                .text(
+                    "side",
+                    trades.iter().map(|trade| if trade.short { "short" } else { "long" }.to_owned()).collect(),
+                )
+                .numbers("pnl", trades.iter().map(|trade| trade.pnl.unwrap_or(f64::NAN)).collect()),
+        );
+        outputs.distribution("sample", Distribution::new(returns.to_vec()).mark("first", returns[0]));
+        outputs.undefined("ratio", format!("{} bars at {}", context.run.bars, inputs.timestamps().len()));
+        Ok(outputs)
+    }
+}
+
+/// A tool at the point `per_bar`: the sum of the period returns so far, and the equity of each bar.
+#[derive(Default)]
+struct Running {
+    bars: usize,
+    sum: f64,
+    equity: Vec<f64>,
+    trades: usize,
+}
+
+impl Running {
+    fn definition() -> ToolDefinition {
+        definition(
+            RUNNING_ID,
+            "Running",
+            Point::PerBar,
+            vec![Input::Equity, Input::Returns, Input::Trades],
+            vec![
+                output("sum", OutputType::Scalar),
+                output("equity", OutputType::Series),
+                output("trades", OutputType::Scalar),
+            ],
+        )
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PerBar for Running {
+    fn begin(&mut self, context: &Context<'_>) -> Result<(), Refusal> {
+        if context.parameters.get("refuse").is_some() {
+            return Err(Refusal::new("the step asked to be refused"));
+        }
+        *self = Self {
+            bars: context.run.bars,
+            equity: vec![f64::NAN; context.run.bars],
+            ..Self::default()
+        };
+        Ok(())
+    }
+
+    fn step(&mut self, bar: &Bar<'_>) {
+        self.equity[bar.index()] = bar.equity();
+        self.sum += bar.period_return().unwrap_or(0.0);
+        self.trades += bar.trades().len();
+    }
+
+    fn read(&self) -> Outputs {
+        let mut outputs = Outputs::new();
+        outputs.scalar("sum", self.sum);
+        outputs.series("equity", self.equity.clone());
+        outputs.scalar("trades", self.trades as f64);
+        debug_assert_eq!(self.equity.len(), self.bars);
+        outputs
+    }
+}
+
+/// A tool at the point `across_runs`: how far the chosen candidate's total is above the mean total.
+struct Spread;
+
+impl Spread {
+    fn definition() -> ToolDefinition {
+        definition(
+            SPREAD_ID,
+            "Spread",
+            Point::AcrossRuns,
+            vec![Input::Candidates],
+            vec![output("lead", OutputType::Scalar), output("tried", OutputType::Scalar)],
+        )
+    }
+
+    fn new() -> Self {
+        Spread
+    }
+}
+
+impl AcrossRuns for Spread {
+    fn compute(&self, candidates: &Candidates<'_>, _context: &Context<'_>) -> Result<Outputs, Refusal> {
+        let totals: Vec<f64> = candidates.returns().iter().map(|returns| returns.iter().sum()).collect();
+        let mean = totals.iter().sum::<f64>() / totals.len() as f64;
+        let mut outputs = Outputs::new();
+        match candidates.selected() {
+            Some(selected) => outputs.scalar("lead", totals[selected] - mean - candidates.risk_free().map_or(0.0, |rates| rates[0])),
+            None => outputs.undefined("lead", "no candidate was chosen"),
+        }
+        outputs.scalar("tried", candidates.count() as f64 + candidates.period_ends().len() as f64);
+        Ok(outputs)
+    }
+}
+
+neurotrader_sdk::export_plugin! {
+    after_run: [Summary],
+    per_bar: [Running],
+    across_runs: [Spread],
+}
+
+// ---------------------------------------------------------------------------------------------
+// The host's side of a call.
+
+fn call(handle: u64, method: Method, input: &[u8]) -> (i32, AlignedBuffer, usize) {
+    let mut buffer = AlignedBuffer::with_capacity(16);
+    let mut len = 0usize;
+    let send = |buffer: &mut AlignedBuffer, len: &mut usize| unsafe {
+        nt_instance_call(
+            handle,
+            method.as_raw(),
+            input.as_ptr(),
+            input.len(),
+            buffer.as_mut_slice().as_mut_ptr(),
+            buffer.capacity(),
+            len,
+        )
+    };
+    let mut status = send(&mut buffer, &mut len);
+    if status == Status::BufferTooSmall.as_raw() {
+        buffer.reserve(len);
+        status = send(&mut buffer, &mut len);
+    }
+    (status, buffer, len)
+}
+
+fn outputs_of(handle: u64, method: Method, input: &[u8]) -> Outputs {
+    let (status, buffer, len) = call(handle, method, input);
+    assert_eq!(status, Status::Ok.as_raw(), "{}", String::from_utf8_lossy(&buffer.as_slice()[..len]));
+    tool::decode_outputs(&buffer.as_slice()[..len]).expect("the reply is a frame of outputs")
+}
+
+fn instance(id: u128) -> u64 {
+    let raw = Uuid::from_u128(id).into_bytes();
+    let mut handle = 0u64;
+    let status = unsafe { nt_instance_new(raw.as_ptr(), std::ptr::null(), 0, 0, &mut handle) };
+    assert_eq!(status, Status::Ok.as_raw());
+    handle
+}
+
+fn start() -> Timestamp {
+    Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap()
+}
+
+fn stamps(bars: usize) -> Vec<Timestamp> {
+    (0..bars).map(|bar| start() + Duration::days(bar as i64)).collect()
+}
+
+fn facts(bars: usize) -> RunFacts {
+    RunFacts {
+        interval: Interval::OneDay,
+        first: start(),
+        last: start() + Duration::days(bars as i64 - 1),
+        bars,
+        quote: AssetId::from(Uuid::from_u128(7)),
+    }
+}
+
+fn context<'a>(parameters: &'a Json, run: &'a RunFacts) -> Context<'a> {
+    Context {
+        periods_per_year: 4.0,
+        confidence: 0.9,
+        parameters,
+        seed: 3,
+        run,
+    }
+}
+
+fn trade(day: i64, pnl: Option<f64>, short: bool) -> Trade {
+    Trade {
+        opened_at: start() + Duration::days(day - 1),
+        closed_at: start() + Duration::days(day),
+        quantity: 2.0,
+        cost: Some(100.0),
+        proceeds: None,
+        pnl,
+        holding_steps: 1,
+        short,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_manifest_lists_the_tools_and_no_algorithm() {
+    let mut buffer = vec![0u8; 16_384];
+    let mut len = 0usize;
+    let status = unsafe { nt_manifest(buffer.as_mut_ptr(), buffer.len(), &mut len) };
+    assert_eq!(status, Status::Ok.as_raw());
+    let manifest: Manifest = serde_json::from_slice(&buffer[..len]).expect("the manifest is JSON");
+
+    assert!(manifest.algorithms.is_empty());
+    let names: Vec<&str> = manifest.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["Summary", "Running", "Spread"]);
+    assert_eq!(manifest.tools[1].point, Point::PerBar);
+}
+
+#[test]
+fn a_tool_after_the_run_is_handed_its_inputs_and_returns_every_type() {
+    let handle = instance(SUMMARY_ID);
+    let timestamps = stamps(4);
+    let equity = [100.0, 101.0, 99.0, 104.0];
+    let returns = [0.01, -0.02, 0.05];
+    let trades = [trade(1, Some(4.5), false), trade(3, None, true)];
+    let inputs = Inputs::new(&timestamps).with_equity(&equity).with_returns(&returns).with_trades(&trades);
+    let (parameters, run) = (json!({ "scale": 2.0 }), facts(4));
+    let request = tool::encode_compute(&inputs, &context(&parameters, &run)).unwrap();
+
+    let outputs = outputs_of(handle, Method::ToolCompute, request.as_bytes());
+
+    assert_eq!(outputs.scalar_value("sum"), Some(0.01 + -0.02 + 0.05));
+    // The seed, the convention and a parameter, each from the header.
+    assert_eq!(outputs.scalar_value("scaled"), Some(2.0 * 3.0 * 4.0));
+    let Some(Value::Interval(span)) = outputs.get("span") else {
+        panic!("an interval")
+    };
+    assert_eq!((span.lower, span.upper, span.level, span.method.as_str()), (-0.02, 0.05, 0.9, "range"));
+    let Some(Value::Series(doubled)) = outputs.get("doubled") else {
+        panic!("a series")
+    };
+    assert!(doubled[0].is_nan());
+    assert_eq!(doubled[1..], [202.0, 198.0, 208.0]);
+    let Some(Value::Table(table)) = outputs.get("trades") else {
+        panic!("a table")
+    };
+    let expected = Table::new()
+        .times("closed_at", vec![trades[0].closed_at, trades[1].closed_at])
+        .text("side", vec!["long".to_owned(), "short".to_owned()])
+        .numbers("pnl", vec![4.5, f64::NAN]);
+    assert_eq!(table.columns()[..2], expected.columns()[..2]);
+    let (_, neurotrader_sdk::analysis::Column::Numbers(pnl)) = &table.columns()[2] else {
+        panic!("numbers")
+    };
+    // A round trip without a profit crosses as one without, and not as zero.
+    assert!(pnl[0] == 4.5 && pnl[1].is_nan());
+    let Some(Value::Distribution(sample)) = outputs.get("sample") else {
+        panic!("a distribution")
+    };
+    assert_eq!(sample.sample, returns);
+    assert_eq!((sample.marks[0].label.as_str(), sample.marks[0].value), ("first", 0.01));
+    assert_eq!(outputs.get("ratio"), Some(&Value::Undefined("4 bars at 4".to_owned())));
+    // What crossed is what the host holds against the declaration.
+    assert_eq!(outputs.conform(&Summary::definition(), 4), Ok(()));
+
+    // The same instance again with other returns and the same stamps: nothing of the first call
+    // is left in the answer.
+    let returns = [0.5, 0.25, 0.25];
+    let inputs = Inputs::new(&timestamps).with_equity(&equity).with_returns(&returns).with_trades(&[]);
+    let request = tool::encode_compute(&inputs, &context(&parameters, &run)).unwrap();
+    let outputs = outputs_of(handle, Method::ToolCompute, request.as_bytes());
+    assert_eq!(outputs.scalar_value("sum"), Some(1.0));
+    let Some(Value::Table(table)) = outputs.get("trades") else {
+        panic!("a table")
+    };
+    assert_eq!(table.rows(), 0);
+
+    assert_eq!(unsafe { nt_instance_free(handle) }, Status::Ok.as_raw());
+    assert_eq!(unsafe { nt_instance_free(handle) }, Status::InvalidHandle.as_raw());
+}
+
+#[test]
+fn a_tool_that_refuses_says_why() {
+    let handle = instance(SUMMARY_ID);
+    let timestamps = stamps(2);
+    let inputs = Inputs::new(&timestamps).with_equity(&[1.0, 1.0]).with_returns(&[0.0]).with_trades(&[]);
+    let (parameters, run) = (Json::Null, facts(2));
+    let request = tool::encode_compute(&inputs, &context(&parameters, &run)).unwrap();
+
+    let (status, buffer, len) = call(handle, Method::ToolCompute, request.as_bytes());
+
+    assert_eq!(status, Status::Refused.as_raw());
+    assert_eq!(&buffer.as_slice()[..len], b"the parameter `scale` is not a number");
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn a_tool_per_bar_takes_its_bars_in_batches_and_is_read_between_them() {
+    let handle = instance(RUNNING_ID);
+    let (parameters, run) = (Json::Null, facts(4));
+    let begin = tool::encode_begin(&context(&parameters, &run)).unwrap();
+    assert_eq!(call(handle, Method::ToolBegin, begin.as_bytes()).0, Status::Ok.as_raw());
+
+    let timestamps = stamps(4);
+    let closed = [trade(2, Some(1.0), false)];
+    let bar = |index: usize, period_return: Option<f64>| {
+        Bar::new(index, timestamps[index])
+            .with_equity(100.0 + index as f64)
+            .with_period_return(period_return)
+            .with_trades(if index == 2 { &closed } else { &[] })
+    };
+
+    let mut batch = BarBatch::new();
+    batch.push(&bar(0, None));
+    batch.push(&bar(1, Some(0.25)));
+    let (status, _, len) = call(handle, Method::ToolStep, batch.as_bytes());
+    assert_eq!((status, len), (Status::Ok.as_raw(), 0));
+
+    let outputs = outputs_of(handle, Method::ToolRead, &[]);
+    assert_eq!(outputs.scalar_value("sum"), Some(0.25));
+    let Some(Value::Series(equity)) = outputs.get("equity") else {
+        panic!("a series")
+    };
+    assert_eq!(equity[..2], [100.0, 101.0]);
+    assert!(equity[2].is_nan() && equity[3].is_nan());
+
+    batch.clear();
+    batch.push(&bar(2, Some(0.5)));
+    batch.push(&bar(3, None));
+    assert_eq!(batch.len(), 2);
+    assert_eq!(call(handle, Method::ToolStep, batch.as_bytes()).0, Status::Ok.as_raw());
+    let outputs = outputs_of(handle, Method::ToolRead, &[]);
+    assert_eq!(outputs.scalar_value("sum"), Some(0.75));
+    assert_eq!(outputs.scalar_value("trades"), Some(1.0));
+    assert!(outputs.conform(&Running::definition(), 4).is_ok());
+
+    // A second replay starts from nothing, and a refusal at `begin` carries its message.
+    assert_eq!(call(handle, Method::ToolBegin, begin.as_bytes()).0, Status::Ok.as_raw());
+    assert_eq!(outputs_of(handle, Method::ToolRead, &[]).scalar_value("sum"), Some(0.0));
+    let parameters = json!({ "refuse": true });
+    let refused = tool::encode_begin(&context(&parameters, &run)).unwrap();
+    let (status, buffer, len) = call(handle, Method::ToolBegin, refused.as_bytes());
+    assert_eq!(status, Status::Refused.as_raw());
+    assert_eq!(&buffer.as_slice()[..len], b"the step asked to be refused");
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn a_tool_across_runs_is_handed_the_candidates() {
+    let handle = instance(SPREAD_ID);
+    let (first, second, third) = ([0.1, 0.1], [0.3, 0.3], [0.0, 0.2]);
+    let period_ends = stamps(2);
+    let risk_free = [0.01, 0.01];
+    let candidates = Candidates::new(9, vec![&first, &second, &third])
+        .with_selected(1)
+        .with_period_ends(&period_ends)
+        .with_risk_free(&risk_free);
+    let (parameters, run) = (Json::Null, facts(3));
+    let request = tool::encode_candidates(&candidates, &context(&parameters, &run)).unwrap();
+
+    let outputs = outputs_of(handle, Method::ToolCompute, request.as_bytes());
+
+    let mean = (0.2 + 0.6 + 0.2) / 3.0;
+    assert_eq!(outputs.scalar_value("lead"), Some(0.6 - mean - 0.01));
+    // Nine tried, and the two stamps that crossed.
+    assert_eq!(outputs.scalar_value("tried"), Some(11.0));
+
+    let unchosen = Candidates::new(3, vec![&first, &second, &third]);
+    let request = tool::encode_candidates(&unchosen, &context(&parameters, &run)).unwrap();
+    let outputs = outputs_of(handle, Method::ToolCompute, request.as_bytes());
+    assert_eq!(outputs.get("lead"), Some(&Value::Undefined("no candidate was chosen".to_owned())));
+    assert_eq!(outputs.scalar_value("tried"), Some(3.0));
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn a_method_of_another_point_and_a_payload_that_is_no_frame_are_refused() {
+    let after_run = instance(SUMMARY_ID);
+    let per_bar = instance(RUNNING_ID);
+
+    // A method the instance's point does not have, and an algorithm's method on a tool.
+    assert_eq!(call(after_run, Method::ToolRead, &[]).0, Status::UnknownMethod.as_raw());
+    assert_eq!(call(per_bar, Method::ToolCompute, &[]).0, Status::UnknownMethod.as_raw());
+    assert_eq!(call(after_run, Method::Parameters, &[]).0, Status::UnknownMethod.as_raw());
+
+    // No frame at all, a header that describes more than was sent, and a batch cut short.
+    assert_eq!(call(after_run, Method::ToolCompute, &[]).0, Status::InvalidInput.as_raw());
+    let (status, buffer, len) = call(after_run, Method::ToolCompute, bytemuck_free(&[400u64, 0]));
+    assert_eq!(status, Status::InvalidInput.as_raw());
+    assert!(String::from_utf8_lossy(&buffer.as_slice()[..len]).contains("header describes"));
+    let mut batch = BarBatch::new();
+    batch.push(&Bar::new(0, start()).with_equity(1.0));
+    let bytes = batch.as_bytes();
+    assert_eq!(
+        call(per_bar, Method::ToolStep, &bytes[..bytes.len() - 8]).0,
+        Status::InvalidInput.as_raw()
+    );
+
+    // A tool this library does not publish.
+    let raw = Uuid::from_u128(0x9999).into_bytes();
+    let mut handle = 0u64;
+    let status = unsafe { nt_instance_new(raw.as_ptr(), std::ptr::null(), 0, 0, &mut handle) };
+    assert_eq!(status, Status::UnknownAlgorithm.as_raw());
+
+    unsafe { nt_instance_free(after_run) };
+    unsafe { nt_instance_free(per_bar) };
+}
+
+/// Words as the bytes they are, which a `u64` slice keeps 8-aligned.
+fn bytemuck_free(words: &'static [u64]) -> &'static [u8] {
+    unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), words.len() * 8) }
+}
+
+#[test]
+fn a_reply_that_does_not_fit_reports_the_length_and_is_computed_again() {
+    let handle = instance(SPREAD_ID);
+    let returns = [0.1, 0.2];
+    let (parameters, run) = (Json::Null, facts(3));
+    let request = tool::encode_candidates(&Candidates::new(1, vec![&returns]).with_selected(0), &context(&parameters, &run)).unwrap();
+
+    let mut len = 0usize;
+    let status = unsafe {
+        nt_instance_call(
+            handle,
+            Method::ToolCompute.as_raw(),
+            request.as_bytes().as_ptr(),
+            request.as_bytes().len(),
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+        )
+    };
+    assert_eq!(status, Status::BufferTooSmall.as_raw());
+    assert!(len > 0 && len.is_multiple_of(8));
+
+    let outputs = outputs_of(handle, Method::ToolCompute, request.as_bytes());
+    assert_eq!(outputs.scalar_value("tried"), Some(1.0));
+    unsafe { nt_instance_free(handle) };
+}

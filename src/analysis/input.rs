@@ -47,15 +47,15 @@ pub struct Trade {
 /// The setters are for the host, and for a test that drives a tool.
 #[derive(Clone, Debug, Default)]
 pub struct Inputs<'a> {
-    timestamps: &'a [Timestamp],
-    period_ends: Option<&'a [Timestamp]>,
-    equity: Option<&'a [f64]>,
-    drawdown: Option<&'a [f64]>,
-    returns: Option<&'a [f64]>,
-    log_returns: Option<&'a [f64]>,
-    benchmark: Option<&'a [f64]>,
-    risk_free: Option<&'a [f64]>,
-    trades: Option<&'a [Trade]>,
+    pub(crate) timestamps: &'a [Timestamp],
+    pub(crate) period_ends: Option<&'a [Timestamp]>,
+    pub(crate) equity: Option<&'a [f64]>,
+    pub(crate) drawdown: Option<&'a [f64]>,
+    pub(crate) returns: Option<&'a [f64]>,
+    pub(crate) log_returns: Option<&'a [f64]>,
+    pub(crate) benchmark: Option<&'a [f64]>,
+    pub(crate) risk_free: Option<&'a [f64]>,
+    pub(crate) trades: Option<&'a [Trade]>,
 }
 
 impl<'a> Inputs<'a> {
@@ -165,15 +165,15 @@ impl<'a> Inputs<'a> {
 /// As with [`Inputs`], reading an input the tool did not declare panics.
 #[derive(Clone, Debug)]
 pub struct Bar<'a> {
-    index: usize,
-    timestamp: Timestamp,
-    equity: Option<f64>,
-    drawdown: Option<f64>,
-    period_return: Option<Option<f64>>,
-    period_log_return: Option<Option<f64>>,
-    period_benchmark: Option<Option<f64>>,
-    period_risk_free: Option<Option<f64>>,
-    trades: Option<&'a [Trade]>,
+    pub(crate) index: usize,
+    pub(crate) timestamp: Timestamp,
+    pub(crate) equity: Option<f64>,
+    pub(crate) drawdown: Option<f64>,
+    pub(crate) period_return: Option<Option<f64>>,
+    pub(crate) period_log_return: Option<Option<f64>>,
+    pub(crate) period_benchmark: Option<Option<f64>>,
+    pub(crate) period_risk_free: Option<Option<f64>>,
+    pub(crate) trades: Option<&'a [Trade]>,
 }
 
 impl<'a> Bar<'a> {
@@ -281,11 +281,11 @@ impl<'a> Bar<'a> {
 /// host, and for a test that drives a tool.
 #[derive(Clone, Debug)]
 pub struct Candidates<'a> {
-    count: u64,
-    returns: Vec<&'a [f64]>,
-    selected: Option<usize>,
-    period_ends: &'a [Timestamp],
-    risk_free: &'a [f64],
+    pub(crate) count: u64,
+    pub(crate) returns: Vec<&'a [f64]>,
+    pub(crate) selected: Option<usize>,
+    pub(crate) period_ends: &'a [Timestamp],
+    pub(crate) risk_free: &'a [f64],
 }
 
 impl<'a> Candidates<'a> {

@@ -61,8 +61,8 @@ pub struct Manifest {
     /// one that has no tools, so that a library publishing only algorithms writes the same bytes it
     /// always did and a host built before the field reads it unchanged.
     ///
-    /// The list is all that crosses so far: no method calls a tool across the waist yet, so a host
-    /// can show what a library offers and cannot run it. See [`analysis`](crate::analysis).
+    /// [`export_plugin!`](crate::export_plugin) fills it, and a host runs what it lists through the
+    /// tool methods of [`abi::tool`](crate::abi::tool).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
 }

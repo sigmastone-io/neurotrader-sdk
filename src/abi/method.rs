@@ -63,6 +63,24 @@ pub enum Method {
     /// [`Status::UnknownMethod`](super::Status::UnknownMethod), which the host takes as "not
     /// interested" and stops sending. Such a plugin is limited, not misread.
     Fills = 8,
+
+    /// In: a tool [frame](super::tool) of the context and the inputs. Out: a frame of the outputs,
+    /// or a refusal message. Sent to an instance of a tool at the point `after_run` or
+    /// `across_runs`, which is what decides which inputs the frame holds.
+    ///
+    /// The four tool methods arrived after version 2 with no bump, for the reason `Fills` did: a
+    /// library built before them publishes no tool, so no host has an instance to send them to.
+    ToolCompute = 9,
+
+    /// In: a tool frame of the context alone. Out: nothing, or a refusal message. Sent to an
+    /// instance of a tool at the point `per_bar` before the first bar of every replay.
+    ToolBegin = 10,
+
+    /// In: a [`BarBatch`](super::tool::BarBatch), one bar after another. Out: nothing.
+    ToolStep = 11,
+
+    /// In: nothing. Out: a frame of the outputs as of the bars sent so far.
+    ToolRead = 12,
 }
 
 impl Method {
@@ -83,6 +101,10 @@ impl Method {
             6 => Some(Method::StoreState),
             7 => Some(Method::RestoreState),
             8 => Some(Method::Fills),
+            9 => Some(Method::ToolCompute),
+            10 => Some(Method::ToolBegin),
+            11 => Some(Method::ToolStep),
+            12 => Some(Method::ToolRead),
             _ => None,
         }
     }
