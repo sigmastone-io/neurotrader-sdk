@@ -80,6 +80,21 @@ impl MarginTerms {
     }
 }
 
+/// The cash of an account whose sales settle later, as a stock broker's cash account does.
+///
+/// A sale's proceeds are part of the cash at once but cannot be spent freely until they settle (one
+/// business day after the trade on US equities). Buying with unsettled proceeds and selling that
+/// purchase before they settle is a good-faith violation, which the broker restricts the account
+/// for, so a strategy on such an account sizes its buys from [`settled`](Self::settled), which is
+/// also what the engine holds it to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settlement {
+    /// Cash that may be spent, in the reporting asset.
+    pub settled: f64,
+    /// Proceeds of sales that have not settled yet, in the reporting asset.
+    pub unsettled: f64,
+}
+
 /// The account as the broker values it at this candle, beyond the per-asset balances.
 ///
 /// Every money figure is in the run's reporting asset, converted the way the account's net worth is
@@ -109,6 +124,10 @@ pub struct AccountView {
     pub borrowings: HashMap<AssetId, Liability>,
     /// The margin rules, or `None` on a spot account.
     pub terms: Option<MarginTerms>,
+    /// The cash split by settlement, or `None` where trades settle at once (a crypto account, and a
+    /// simulation, which does not model settlement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<Settlement>,
 }
 
 impl Default for AccountView {
@@ -123,6 +142,7 @@ impl Default for AccountView {
             liquidated: false,
             borrowings: HashMap::new(),
             terms: None,
+            settlement: None,
         }
     }
 }

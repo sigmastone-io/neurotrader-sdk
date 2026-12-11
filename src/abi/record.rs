@@ -41,7 +41,7 @@ use uuid::Uuid;
 use crate::quant::{OHLC, Timestamp};
 use crate::trading::{
     AccountView, Action, Fill, FillReport, FillTotals, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderStatus,
-    OrderType, SPOT_LEVERAGE, TimeInForce,
+    OrderType, SPOT_LEVERAGE, Settlement, TimeInForce,
 };
 
 /// Why a record could not be read as the value it claims to be.
@@ -128,6 +128,9 @@ pub mod tag {
     pub const TIF_FOK: u8 = 2;
     /// Good till date: the instant is in the record's `tif_expiry_us` field.
     pub const TIF_GTD: u8 = 3;
+    /// Day: expires at the close of the session it was placed in. Added under version 2; a plugin
+    /// built before it never places one, and is only ever shown its own orders.
+    pub const TIF_DAY: u8 = 4;
 
     pub const ACTION_SUBMIT: u8 = 1;
     pub const ACTION_CANCEL: u8 = 2;
@@ -222,6 +225,7 @@ fn tif_fields(time_in_force: &TimeInForce) -> (u8, i64) {
         TimeInForce::ImmediateOrCancel => (tag::TIF_IOC, 0),
         TimeInForce::FillOrKill => (tag::TIF_FOK, 0),
         TimeInForce::GoodTillDate(when) => (tag::TIF_GTD, micros(*when)),
+        TimeInForce::Day => (tag::TIF_DAY, 0),
     }
 }
 
@@ -231,6 +235,7 @@ fn read_tif(raw: u8, expiry: i64) -> Result<TimeInForce, AbiError> {
         tag::TIF_IOC => Ok(TimeInForce::ImmediateOrCancel),
         tag::TIF_FOK => Ok(TimeInForce::FillOrKill),
         tag::TIF_GTD => Ok(TimeInForce::GoodTillDate(time(expiry)?)),
+        tag::TIF_DAY => Ok(TimeInForce::Day),
         value => Err(AbiError::UnknownTag {
             field: "time in force",
             value,
@@ -733,8 +738,13 @@ pub struct NtAccount {
     /// mean anything.
     pub margin_account: u8,
     pub liquidated: u8,
-    pub _pad: u8,
-    pub reserved: [u64; 2],
+    /// Whether `settled_cash` and `unsettled_cash` mean anything. Was padding before settlement, so a
+    /// host built before it sends zero, which reads as an account whose trades settle at once.
+    pub has_settlement: u8,
+    /// Cash that may be spent, in the reporting asset. Was the first `reserved` word.
+    pub settled_cash: f64,
+    /// Proceeds not settled yet, in the reporting asset. Was the second `reserved` word.
+    pub unsettled_cash: f64,
 }
 
 const _: () = assert!(size_of::<NtAccount>() == 144);
@@ -768,8 +778,9 @@ impl NtAccount {
             margin_call: view.margin_call as u8,
             margin_account: view.terms.is_some() as u8,
             liquidated: view.liquidated as u8,
-            _pad: 0,
-            reserved: [0; 2],
+            has_settlement: view.settlement.is_some() as u8,
+            settled_cash: view.settlement.map_or(0.0, |cash| cash.settled),
+            unsettled_cash: view.settlement.map_or(0.0, |cash| cash.unsettled),
         }
     }
 
@@ -791,6 +802,10 @@ impl NtAccount {
             liquidated: self.liquidated != 0,
             borrowings: liabilities.iter().map(|record| (record.asset_id(), record.liability())).collect(),
             terms,
+            settlement: (self.has_settlement != 0).then_some(Settlement {
+                settled: self.settled_cash,
+                unsettled: self.unsettled_cash,
+            }),
         }
     }
 }
