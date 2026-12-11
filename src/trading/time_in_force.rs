@@ -17,4 +17,11 @@ pub enum TimeInForce {
 
     /// Good Till Date — stays open until the specified timestamp.
     GoodTillDate(Timestamp),
+
+    /// Day — stays open until the close of the trading session it was placed in, then expires.
+    ///
+    /// The default at a stock broker. It only means something where the market closes: a broker or
+    /// a simulation whose market never does (a crypto exchange) refuses it by name rather than
+    /// guessing a close.
+    Day,
 }

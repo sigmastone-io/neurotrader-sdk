@@ -17,7 +17,7 @@ use neurotrader_sdk::abi::record::tag;
 use neurotrader_sdk::abi::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView, frame};
 use neurotrader_sdk::quant::OHLC;
 use neurotrader_sdk::trading::{
-    AccountView, Action, Fill, FillReport, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderType, TimeInForce,
+    AccountView, Action, Fill, FillReport, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderType, Settlement, TimeInForce,
 };
 
 fn ticker() -> TickerId {
@@ -181,6 +181,22 @@ fn a_good_till_date_keeps_its_date() {
     assert_eq!(view.time_in_force().expect("a tag this build wrote"), TimeInForce::GoodTillDate(expiry));
 }
 
+/// `Day` carries no value and took the next free tag, so it crosses in both records as a bare tag.
+#[test]
+fn a_day_order_crosses_as_its_own_tag() {
+    let order = Order::new_limit_order(ticker(), OrderSide::Buy, 10.0, 180.0, TimeInForce::Day);
+
+    let view = NtOrderView::new(&order);
+    assert_eq!(view.time_in_force, tag::TIF_DAY);
+    assert_eq!(view.time_in_force().expect("a tag this build wrote"), TimeInForce::Day);
+
+    let record = NtAction::from_action(&Action::SubmitOrder {
+        initiator: Default::default(),
+        order,
+    });
+    assert_eq!(record.time_in_force, tag::TIF_DAY);
+}
+
 #[test]
 fn an_order_view_carries_its_links_and_leaves_the_absent_ones_empty() {
     let mut order = Order::new_market_order(ticker(), OrderSide::Buy, 3.0, TimeInForce::GoodTillCanceled);
@@ -327,6 +343,7 @@ fn margin_view() -> AccountView {
             normal_level: 1.5,
             liquidation_level: 1.1,
         }),
+        settlement: None,
     }
 }
 
@@ -404,6 +421,41 @@ fn a_spot_account_crosses_as_one() {
     assert!(view.offers(1.0));
     assert!(!view.offers(2.0));
     assert_eq!(view.borrowing_capacity(2.0), 0.0);
+}
+
+/// A stock account's cash split crosses in what used to be the padding byte and the reserved tail,
+/// so the record keeps its size and an older host's zeros read as cash that settles at once.
+#[test]
+fn settlement_crosses_and_its_absence_reads_as_none() {
+    let view = AccountView {
+        settlement: Some(Settlement {
+            settled: 2_500.0,
+            unsettled: 750.0,
+        }),
+        ..AccountView::default()
+    };
+
+    let record = NtAccount::new(&view);
+    assert_eq!(record.has_settlement, 1);
+    assert_eq!(record.view(&[]), view, "the split survives the crossing");
+
+    let older_host = NtAccount::new(&AccountView::default());
+    assert_eq!(older_host.has_settlement, 0);
+    assert_eq!(older_host.settled_cash, 0.0);
+    assert_eq!(older_host.view(&[]).settlement, None);
+}
+
+/// The view is serialized for the remote protocol and the journal; one written before settlement
+/// existed must still read, and one with no settlement must not grow the field.
+#[test]
+fn a_view_without_settlement_serializes_as_before() {
+    // A finite margin level: JSON has no infinity, so the default spot view does not round-trip
+    // through `serde_json` whatever this field does.
+    let json = serde_json::to_value(margin_view()).expect("a plain view serializes");
+    assert!(json.get("settlement").is_none());
+
+    let read: AccountView = serde_json::from_value(json).expect("a view without the field reads");
+    assert_eq!(read.settlement, None);
 }
 
 /// The view's helpers answer the two questions a strategy asks before placing a levered order.

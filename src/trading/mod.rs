@@ -19,7 +19,7 @@ pub mod order_status;
 pub mod order_type;
 pub mod time_in_force;
 
-pub use account::{AccountView, Liability, MarginTerms};
+pub use account::{AccountView, Liability, MarginTerms, Settlement};
 pub use action::Action;
 pub use fill::{Fill, FillReport};
 pub use holding::{Holding, HoldingError};

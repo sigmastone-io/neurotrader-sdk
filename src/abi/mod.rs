@@ -81,4 +81,10 @@ pub use status::Status;
 /// was padding. A plugin built before margin therefore decodes the request it always did, ignores
 /// the tail it does not know about, and places spot orders — limited, not misread — while one built
 /// after it reads a request from an older host as a spot account with no record behind it.
+///
+/// Stock accounts arrived after margin, also with no bump. [`NtAccount`]'s padding byte became the
+/// flag that the account's cash is split by settlement, and its two `reserved` words the settled and
+/// unsettled figures, so an older host's zeros read as cash that settles at once. The `Day`
+/// time-in-force took the next free tag: a plugin built before it never places a `Day` order, and
+/// a plugin is only shown its own orders, so it never meets the tag either.
 pub const ABI_VERSION: u32 = 2;

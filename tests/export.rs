@@ -327,6 +327,7 @@ fn a_step_carries_the_arrays_across_and_brings_actions_back() {
             normal_level: 1.5,
             liquidation_level: 1.1,
         }),
+        settlement: None,
     };
     let account = NtAccount::new(&view);
     let liabilities: Vec<NtLiability> = view
