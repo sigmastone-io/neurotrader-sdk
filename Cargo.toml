@@ -39,7 +39,7 @@ version = "1.29.0"
 
 # By tag, as the engine and the Data Plane take it: one release ships one catalog.
 [dependencies.neurotrader-market-data]
-tag = "v0.2.1"
+tag = "v0.3.0"
 git = "https://github.com/sigmastone-io/neurotrader-market-data.git"
 
 [dependencies.id-type]
