@@ -11,6 +11,9 @@
 
 use crate::analysis::definition::Input;
 use crate::quant::Timestamp;
+use crate::trading::OrderSide;
+use crate::trading::order::OrderId;
+use neurotrader_market_data::TickerId;
 
 /// One closed round trip: a lot from the fill that opened it to the fill that exhausted it.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +34,40 @@ pub struct Trade {
     pub holding_steps: u64,
     /// Whether the lot was a short: opened by delivering the asset, closed by receiving it back.
     pub short: bool,
+}
+
+/// One execution: a quantity of one instrument that changed hands at one price.
+///
+/// An order that traded in parts is several of these under one [`order`](Self::order). A trade at a
+/// broker is called a fill, which is the name of the input; the type is named for what it holds so
+/// that it is not confused with [`trading::Fill`](crate::trading::Fill), the part of an order an
+/// algorithm sees. What it adds to that is what a figure about a whole run needs: both amounts in
+/// the one asset the run is accounted in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Execution {
+    /// When it happened. In a backtest, the opening of the candle the order was worked against.
+    pub timestamp: Timestamp,
+    pub ticker: TickerId,
+    /// The order that traded. Where the broker minted it, as it does for a stop that fired, it is
+    /// the minted order and not the one the algorithm placed.
+    pub order: OrderId,
+    pub side: OrderSide,
+    /// The price, in the quote asset of the instrument.
+    pub price: f64,
+    /// The quantity, in the base asset of the instrument. It is the whole of what traded: a fee
+    /// charged in the base asset has not been taken off it.
+    pub quantity: f64,
+    /// What changed hands, before the fee, in the run's primary quote asset. `None` where neither
+    /// side of the instrument is that asset, since no price of the execution leads to it.
+    pub value: Option<f64>,
+    /// The fee, in the run's primary quote asset and at the price of the execution. Negative where
+    /// the venue paid a rebate. `None` where it was charged in an asset the execution gives no price
+    /// for, or where the venue restated it afterwards. A tool says how it treats one; it does not
+    /// read it as zero.
+    pub fee: Option<f64>,
+    /// Whether the order was resting on the book when it traded. Venues charge the two sides at
+    /// different rates.
+    pub maker: bool,
 }
 
 /// The declared inputs of one run, for a tool at [`Point::AfterRun`](crate::analysis::Point::AfterRun).
@@ -56,6 +93,7 @@ pub struct Inputs<'a> {
     pub(crate) benchmark: Option<&'a [f64]>,
     pub(crate) risk_free: Option<&'a [f64]>,
     pub(crate) trades: Option<&'a [Trade]>,
+    pub(crate) fills: Option<&'a [Execution]>,
 }
 
 impl<'a> Inputs<'a> {
@@ -108,6 +146,11 @@ impl<'a> Inputs<'a> {
         self
     }
 
+    pub fn with_fills(mut self, fills: &'a [Execution]) -> Self {
+        self.fills = Some(fills);
+        self
+    }
+
     /// The time of each bar of the run. Always present, since a returned series is laid on it.
     pub fn timestamps(&self) -> &'a [Timestamp] {
         self.timestamps
@@ -154,6 +197,11 @@ impl<'a> Inputs<'a> {
     pub fn trades(&self) -> &'a [Trade] {
         self.trades.unwrap_or_else(|| undeclared(Input::Trades.as_str()))
     }
+
+    /// The executions, in the order the broker made them. Empty for a run that traded nothing.
+    pub fn fills(&self) -> &'a [Execution] {
+        self.fills.unwrap_or_else(|| undeclared(Input::Fills.as_str()))
+    }
 }
 
 /// One bar of the run, for a tool at [`Point::PerBar`](crate::analysis::Point::PerBar).
@@ -174,6 +222,7 @@ pub struct Bar<'a> {
     pub(crate) period_benchmark: Option<Option<f64>>,
     pub(crate) period_risk_free: Option<Option<f64>>,
     pub(crate) trades: Option<&'a [Trade]>,
+    pub(crate) fills: Option<&'a [Execution]>,
 }
 
 impl<'a> Bar<'a> {
@@ -189,6 +238,7 @@ impl<'a> Bar<'a> {
             period_benchmark: None,
             period_risk_free: None,
             trades: None,
+            fills: None,
         }
     }
 
@@ -229,6 +279,12 @@ impl<'a> Bar<'a> {
         self
     }
 
+    /// Supplies the executions made on this bar.
+    pub fn with_fills(mut self, fills: &'a [Execution]) -> Self {
+        self.fills = Some(fills);
+        self
+    }
+
     /// The position of the bar in the run, from zero.
     pub fn index(&self) -> usize {
         self.index
@@ -266,6 +322,11 @@ impl<'a> Bar<'a> {
     /// The round trips that closed on this bar, which is usually none.
     pub fn trades(&self) -> &'a [Trade] {
         self.trades.unwrap_or_else(|| undeclared(Input::Trades.as_str()))
+    }
+
+    /// The executions made on this bar, in the order the broker made them.
+    pub fn fills(&self) -> &'a [Execution] {
+        self.fills.unwrap_or_else(|| undeclared(Input::Fills.as_str()))
     }
 }
 

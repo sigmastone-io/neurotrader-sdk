@@ -45,9 +45,14 @@ use crate::abi::plugin::{refuse, write_out};
 use crate::abi::record::AbiError;
 use crate::abi::status::Status;
 use crate::analysis::{
-    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Inputs, IntervalEstimate, Outputs, PerBar, RunFacts, Table, Trade, Value,
+    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Execution, Inputs, IntervalEstimate, Outputs, PerBar, RunFacts, Table,
+    Trade, Value,
 };
 use crate::quant::Timestamp;
+use crate::trading::OrderSide;
+use crate::trading::order::OrderId;
+use neurotrader_market_data::TickerId;
+use uuid::Uuid;
 
 /// Stamped at the head of every [`ToolInstance`]. It differs from the word an algorithm instance
 /// carries, which is how one `nt_instance_call` tells the two apart.
@@ -58,13 +63,21 @@ const WORD: usize = 8;
 /// The words of one round trip.
 const TRADE_WORDS: usize = 8;
 
-/// The words of one bar before its round trips.
+/// The words of one execution.
+const FILL_WORDS: usize = 10;
+
+/// The words of one bar before its round trips and its executions.
 const BAR_WORDS: usize = 10;
 
 const TRADE_SHORT: u64 = 1;
 const TRADE_COST: u64 = 1 << 1;
 const TRADE_PROCEEDS: u64 = 1 << 2;
 const TRADE_PNL: u64 = 1 << 3;
+
+const FILL_SELL: u64 = 1;
+const FILL_MAKER: u64 = 1 << 1;
+const FILL_VALUE: u64 = 1 << 2;
+const FILL_FEE: u64 = 1 << 3;
 
 const BAR_EQUITY: u64 = 1;
 const BAR_DRAWDOWN: u64 = 1 << 1;
@@ -77,6 +90,10 @@ const BAR_BENCHMARK_CLOSED: u64 = 1 << 7;
 const BAR_RISK_FREE: u64 = 1 << 8;
 const BAR_RISK_FREE_CLOSED: u64 = 1 << 9;
 const BAR_TRADES: u64 = 1 << 10;
+/// After the round trips of the bar come a word with the number of executions, then those. Without
+/// the flag there is no such word, so a host that lends a tool no executions sends the bars a
+/// library built before there were any can read.
+const BAR_FILLS: u64 = 1 << 11;
 
 // ---------------------------------------------------------------------------------------------
 // The frame.
@@ -125,6 +142,13 @@ impl Writer {
         self.arrays.push(trades.len() * TRADE_WORDS);
         for trade in trades {
             push_trade(&mut self.words, trade);
+        }
+    }
+
+    fn fills(&mut self, fills: &[Execution]) {
+        self.arrays.push(fills.len() * FILL_WORDS);
+        for fill in fills {
+            push_fill(&mut self.words, fill);
         }
     }
 
@@ -182,18 +206,82 @@ fn read_trade(words: &[u64]) -> Result<Trade, AbiError> {
     })
 }
 
-fn read_trades(words: &[u64], into: &mut Vec<Trade>) -> Result<(), AbiError> {
-    if !words.len().is_multiple_of(TRADE_WORDS) {
+/// Reads an array of rows of `N` words each into `into`, in place of what it held.
+fn read_rows<const N: usize, T>(words: &[u64], into: &mut Vec<T>, read: impl Fn(&[u64]) -> Result<T, AbiError>) -> Result<(), AbiError> {
+    let (rows, rest) = words.as_chunks::<N>();
+    if !rest.is_empty() {
         return Err(AbiError::LengthMismatch {
-            expected: words.len().next_multiple_of(TRADE_WORDS) * WORD,
+            expected: words.len().next_multiple_of(N) * WORD,
             actual: words.len() * WORD,
         });
     }
     into.clear();
-    for trade in words.as_chunks::<TRADE_WORDS>().0 {
-        into.push(read_trade(trade)?);
+    for row in rows {
+        into.push(read(row)?);
     }
     Ok(())
+}
+
+fn read_trades(words: &[u64], into: &mut Vec<Trade>) -> Result<(), AbiError> {
+    read_rows::<TRADE_WORDS, _>(words, into, read_trade)
+}
+
+fn read_fills(words: &[u64], into: &mut Vec<Execution>) -> Result<(), AbiError> {
+    read_rows::<FILL_WORDS, _>(words, into, read_fill)
+}
+
+/// An identifier as two words, which is its sixteen bytes in their own order on any machine.
+fn id_words(id: &Uuid) -> [u64; 2] {
+    let bytes = id.into_bytes();
+    let (halves, _) = bytes.as_chunks::<WORD>();
+    [u64::from_ne_bytes(halves[0]), u64::from_ne_bytes(halves[1])]
+}
+
+fn read_id(words: &[u64]) -> Uuid {
+    let mut bytes = [0u8; 16];
+    bytes[..WORD].copy_from_slice(&words[0].to_ne_bytes());
+    bytes[WORD..].copy_from_slice(&words[1].to_ne_bytes());
+    Uuid::from_bytes(bytes)
+}
+
+fn push_fill(words: &mut Vec<u64>, fill: &Execution) {
+    let mut flags = 0;
+    if fill.side == OrderSide::Sell {
+        flags |= FILL_SELL;
+    }
+    if fill.maker {
+        flags |= FILL_MAKER;
+    }
+    if fill.value.is_some() {
+        flags |= FILL_VALUE;
+    }
+    if fill.fee.is_some() {
+        flags |= FILL_FEE;
+    }
+    words.push(fill.timestamp.timestamp_micros() as u64);
+    words.extend(id_words(&fill.ticker));
+    words.extend(id_words(&fill.order));
+    words.push(fill.price.to_bits());
+    words.push(fill.quantity.to_bits());
+    words.push(fill.value.unwrap_or(0.0).to_bits());
+    words.push(fill.fee.unwrap_or(0.0).to_bits());
+    words.push(flags);
+}
+
+fn read_fill(words: &[u64]) -> Result<Execution, AbiError> {
+    let flags = words[9];
+    let optional = |bit: u64, word: u64| (flags & bit != 0).then(|| f64::from_bits(word));
+    Ok(Execution {
+        timestamp: time(words[0])?,
+        ticker: TickerId::from(read_id(&words[1..3])),
+        order: OrderId::from(read_id(&words[3..5])),
+        side: if flags & FILL_SELL != 0 { OrderSide::Sell } else { OrderSide::Buy },
+        price: f64::from_bits(words[5]),
+        quantity: f64::from_bits(words[6]),
+        value: optional(FILL_VALUE, words[7]),
+        fee: optional(FILL_FEE, words[8]),
+        maker: flags & FILL_MAKER != 0,
+    })
 }
 
 fn time(word: u64) -> Result<Timestamp, AbiError> {
@@ -317,6 +405,7 @@ const LOG_RETURNS: &str = "log_returns";
 const BENCHMARK: &str = "benchmark";
 const RISK_FREE: &str = "risk_free";
 const TRADES: &str = "trades";
+const FILLS: &str = "fills";
 
 /// The payload of [`Method::ToolCompute`] for a tool at the point `after_run`. The host's half.
 pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Frame, AbiError> {
@@ -344,6 +433,10 @@ pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Fram
     if let Some(trades) = inputs.trades {
         names.push(TRADES.to_owned());
         writer.trades(trades);
+    }
+    if let Some(fills) = inputs.fills {
+        names.push(FILLS.to_owned());
+        writer.fills(fills);
     }
     writer.finish(Request {
         context: ContextBody::of(context),
@@ -433,6 +526,9 @@ impl BarBatch {
         if bar.trades.is_some() {
             flags |= BAR_TRADES;
         }
+        if bar.fills.is_some() {
+            flags |= BAR_FILLS;
+        }
         let trades = bar.trades.unwrap_or(&[]);
 
         self.words.push(bar.index as u64);
@@ -447,6 +543,12 @@ impl BarBatch {
         self.words.push(trades.len() as u64);
         for trade in trades {
             push_trade(&mut self.words, trade);
+        }
+        if let Some(fills) = bar.fills {
+            self.words.push(fills.len() as u64);
+            for fill in fills {
+                push_fill(&mut self.words, fill);
+            }
         }
         self.bars += 1;
     }
@@ -473,7 +575,7 @@ impl BarBatch {
 }
 
 /// Feeds every bar of a batch to `step`, in order.
-fn each_bar(payload: &[u8], trades: &mut Vec<Trade>, mut step: impl FnMut(&Bar<'_>)) -> Result<(), AbiError> {
+fn each_bar(payload: &[u8], rows: &mut Rows, mut step: impl FnMut(&Bar<'_>)) -> Result<(), AbiError> {
     let mut rest = words(payload)?;
     let short = |rest: &[u64], needed: usize| AbiError::LengthMismatch {
         expected: payload.len() + (needed - rest.len()) * WORD,
@@ -492,6 +594,18 @@ fn each_bar(payload: &[u8], trades: &mut Vec<Trade>, mut step: impl FnMut(&Bar<'
         rest = tail;
 
         let flags = head[2];
+        let mut raw_fills: &[u64] = &[];
+        if flags & BAR_FILLS != 0 {
+            let Some((&count, tail)) = rest.split_first() else {
+                return Err(short(rest, 1));
+            };
+            let fill_words = (count as usize).saturating_mul(FILL_WORDS);
+            if tail.len() < fill_words {
+                return Err(short(tail, fill_words));
+            }
+            (raw_fills, rest) = tail.split_at(fill_words);
+        }
+
         let closed = |present: u64, word: u64| (flags & present != 0).then(|| f64::from_bits(word));
         let mut bar = Bar::new(head[0] as usize, time(head[1])?);
         if flags & BAR_EQUITY != 0 {
@@ -513,11 +627,14 @@ fn each_bar(payload: &[u8], trades: &mut Vec<Trade>, mut step: impl FnMut(&Bar<'
             bar = bar.with_period_risk_free(closed(BAR_RISK_FREE_CLOSED, head[8]));
         }
         if flags & BAR_TRADES != 0 {
-            read_trades(raw_trades, trades)?;
-            step(&bar.with_trades(trades));
-        } else {
-            step(&bar);
+            read_trades(raw_trades, &mut rows.trades)?;
+            bar = bar.with_trades(&rows.trades);
         }
+        if flags & BAR_FILLS != 0 {
+            read_fills(raw_fills, &mut rows.fills)?;
+            bar = bar.with_fills(&rows.fills);
+        }
+        step(&bar);
     }
     Ok(())
 }
@@ -724,6 +841,14 @@ impl Stamps {
     }
 }
 
+/// The rows a tool reads as types rather than as numbers, decoded for one call or one bar and kept
+/// for the memory they hold.
+#[derive(Default)]
+struct Rows {
+    trades: Vec<Trade>,
+    fills: Vec<Execution>,
+}
+
 /// One live tool instance, and what its calls reuse.
 ///
 /// `repr(C)` so that the magic word is the first word, which is where
@@ -734,7 +859,7 @@ pub struct ToolInstance {
     tool: ToolKind,
     timestamps: Stamps,
     period_ends: Stamps,
-    trades: Vec<Trade>,
+    rows: Rows,
 }
 
 /// Takes ownership of a constructed tool and returns the handle the host will address it by.
@@ -748,7 +873,7 @@ pub fn install(tool: ToolKind) -> u64 {
         tool,
         timestamps: Stamps::default(),
         period_ends: Stamps::default(),
-        trades: Vec::new(),
+        rows: Rows::default(),
     });
     Box::into_raw(instance) as u64
 }
@@ -782,18 +907,18 @@ pub(crate) unsafe fn call(handle: u64, method: Method, payload: &[u8], out: *mut
         tool,
         timestamps,
         period_ends,
-        trades,
+        rows,
         ..
     } = instance;
 
     let result = match (method, tool) {
-        (Method::ToolCompute, ToolKind::AfterRun(tool)) => after_run(tool.as_ref(), payload, timestamps, period_ends, trades),
+        (Method::ToolCompute, ToolKind::AfterRun(tool)) => after_run(tool.as_ref(), payload, timestamps, period_ends, rows),
         (Method::ToolCompute, ToolKind::AcrossRuns(tool)) => across_runs(tool.as_ref(), payload, period_ends),
         (Method::ToolBegin, ToolKind::PerBar(tool)) => match open::<Request>(payload) {
             Ok((request, _)) => tool.begin(&request.context.context()).map(|()| None).map_err(Failure::Refused),
             Err(error) => Err(Failure::Input(error)),
         },
-        (Method::ToolStep, ToolKind::PerBar(tool)) => each_bar(payload, trades, |bar| tool.step(bar)).map(|()| None).map_err(Failure::Input),
+        (Method::ToolStep, ToolKind::PerBar(tool)) => each_bar(payload, rows, |bar| tool.step(bar)).map(|()| None).map_err(Failure::Input),
         (Method::ToolRead, ToolKind::PerBar(tool)) => Ok(Some(tool.read())),
         _ => return Status::UnknownMethod.as_raw(),
     };
@@ -823,7 +948,7 @@ fn after_run(
     payload: &[u8],
     timestamps: &mut Stamps,
     period_ends: &mut Stamps,
-    trades: &mut Vec<Trade>,
+    rows: &mut Rows,
 ) -> Result<Option<Outputs>, Failure> {
     let (request, arrays): (Request, _) = open(payload).map_err(Failure::Input)?;
     if request.inputs.len() != arrays.len() {
@@ -833,7 +958,7 @@ fn after_run(
     }
 
     let mut series: [Option<&[f64]>; 6] = [None; 6];
-    let (mut has_stamps, mut has_period_ends, mut has_trades) = (false, false, false);
+    let (mut has_stamps, mut has_period_ends, mut has_trades, mut has_fills) = (false, false, false, false);
     for (name, array) in request.inputs.iter().zip(arrays) {
         match name.as_str() {
             TIMESTAMPS => {
@@ -851,8 +976,12 @@ fn after_run(
             BENCHMARK => series[4] = Some(floats(array)),
             RISK_FREE => series[5] = Some(floats(array)),
             TRADES => {
-                read_trades(array, trades).map_err(Failure::Input)?;
+                read_trades(array, &mut rows.trades).map_err(Failure::Input)?;
                 has_trades = true;
+            }
+            FILLS => {
+                read_fills(array, &mut rows.fills).map_err(Failure::Input)?;
+                has_fills = true;
             }
             // An input a later host hands over and this build has no name for.
             _ => {}
@@ -885,7 +1014,10 @@ fn after_run(
         inputs = inputs.with_risk_free(risk_free);
     }
     if has_trades {
-        inputs = inputs.with_trades(trades);
+        inputs = inputs.with_trades(&rows.trades);
+    }
+    if has_fills {
+        inputs = inputs.with_fills(&rows.fills);
     }
 
     tool.compute(&inputs, &request.context.context()).map(Some).map_err(Failure::Refused)

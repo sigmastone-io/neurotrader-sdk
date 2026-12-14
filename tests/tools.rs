@@ -8,7 +8,7 @@
 //! through the same `extern "C"` functions, over 8-aligned buffers, with the frames a host encodes.
 
 use chrono::{Duration, TimeZone, Utc};
-use neurotrader_market_data::AssetId;
+use neurotrader_market_data::{AssetId, TickerId};
 use serde_json::{Value as Json, json};
 use uuid::Uuid;
 
@@ -16,14 +16,18 @@ use neurotrader_sdk::abi::frame::AlignedBuffer;
 use neurotrader_sdk::abi::tool::{self, BarBatch};
 use neurotrader_sdk::abi::{Manifest, Method, Status};
 use neurotrader_sdk::analysis::{
-    AcrossRuns, AfterRun, Bar, Candidates, ColumnDeclaration, ColumnType, Context, Distribution, Group, Input, Inputs, IntervalEstimate,
+    AcrossRuns, AfterRun, Bar, Candidates, ColumnDeclaration, ColumnType, Context, Distribution, Execution, Group, Input, Inputs, IntervalEstimate,
     OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, RunFacts, Table, ToolDefinition, ToolId, Trade, Unit, Value,
 };
 use neurotrader_sdk::quant::{Interval, Timestamp};
+use neurotrader_sdk::trading::OrderSide;
+use neurotrader_sdk::trading::order::OrderId;
 
 const SUMMARY_ID: u128 = 0x5101;
 const RUNNING_ID: u128 = 0x5102;
 const SPREAD_ID: u128 = 0x5103;
+const LEDGER_ID: u128 = 0x5104;
+const TALLY_ID: u128 = 0x5105;
 
 fn output(name: &str, kind: OutputType) -> OutputDeclaration {
     OutputDeclaration {
@@ -199,6 +203,91 @@ impl PerBar for Running {
     }
 }
 
+/// A tool at the point `after_run` that reads the executions and nothing else: each one written out
+/// as text, so that a field that crossed wrongly shows.
+struct Ledger;
+
+fn spelled(fill: &Execution) -> String {
+    format!("{fill:?}")
+}
+
+impl Ledger {
+    fn definition() -> ToolDefinition {
+        let lines = OutputDeclaration {
+            columns: vec![ColumnDeclaration {
+                name: "fill".to_owned(),
+                label: "Fill".to_owned(),
+                kind: ColumnType::Text,
+                unit: Unit::None,
+            }],
+            ..output("lines", OutputType::Table)
+        };
+        definition(LEDGER_ID, "Ledger", Point::AfterRun, vec![Input::Fills], vec![lines])
+    }
+
+    fn new() -> Self {
+        Ledger
+    }
+}
+
+impl AfterRun for Ledger {
+    fn compute(&self, inputs: &Inputs<'_>, _context: &Context<'_>) -> Result<Outputs, Refusal> {
+        let mut outputs = Outputs::new();
+        outputs.table("lines", Table::new().text("fill", inputs.fills().iter().map(spelled).collect()));
+        Ok(outputs)
+    }
+}
+
+/// A tool at the point `per_bar` that reads the round trips and the executions of each bar, which
+/// follow one another in the frame.
+#[derive(Default)]
+struct Tally {
+    fees: f64,
+    trades: usize,
+    fills: Vec<f64>,
+}
+
+impl Tally {
+    fn definition() -> ToolDefinition {
+        definition(
+            TALLY_ID,
+            "Tally",
+            Point::PerBar,
+            vec![Input::Trades, Input::Fills],
+            vec![
+                output("fees", OutputType::Scalar),
+                output("trades", OutputType::Scalar),
+                output("fills", OutputType::Series),
+            ],
+        )
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PerBar for Tally {
+    fn begin(&mut self, _context: &Context<'_>) -> Result<(), Refusal> {
+        *self = Self::default();
+        Ok(())
+    }
+
+    fn step(&mut self, bar: &Bar<'_>) {
+        self.trades += bar.trades().len();
+        self.fills.push(bar.fills().len() as f64);
+        self.fees += bar.fills().iter().filter_map(|fill| fill.fee).sum::<f64>();
+    }
+
+    fn read(&self) -> Outputs {
+        let mut outputs = Outputs::new();
+        outputs.scalar("fees", self.fees);
+        outputs.scalar("trades", self.trades as f64);
+        outputs.series("fills", self.fills.clone());
+        outputs
+    }
+}
+
 /// A tool at the point `across_runs`: how far the chosen candidate's total is above the mean total.
 struct Spread;
 
@@ -233,8 +322,8 @@ impl AcrossRuns for Spread {
 }
 
 neurotrader_sdk::export_plugin! {
-    after_run: [Summary],
-    per_bar: [Running],
+    after_run: [Summary, Ledger],
+    per_bar: [Running, Tally],
     across_runs: [Spread],
 }
 
@@ -330,8 +419,8 @@ fn the_manifest_lists_the_tools_and_no_algorithm() {
 
     assert!(manifest.algorithms.is_empty());
     let names: Vec<&str> = manifest.tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["Summary", "Running", "Spread"]);
-    assert_eq!(manifest.tools[1].point, Point::PerBar);
+    assert_eq!(names, ["Summary", "Ledger", "Running", "Tally", "Spread"]);
+    assert_eq!(manifest.tools[2].point, Point::PerBar);
 }
 
 #[test]
@@ -395,6 +484,70 @@ fn a_tool_after_the_run_is_handed_its_inputs_and_returns_every_type() {
 
     assert_eq!(unsafe { nt_instance_free(handle) }, Status::Ok.as_raw());
     assert_eq!(unsafe { nt_instance_free(handle) }, Status::InvalidHandle.as_raw());
+}
+
+fn fill(day: i64, value: Option<f64>, fee: Option<f64>) -> Execution {
+    Execution {
+        timestamp: start() + Duration::days(day),
+        ticker: TickerId::from(Uuid::from_u128(0x0123_4567_89ab_cdef_0011_2233_4455_6677)),
+        order: OrderId::from(Uuid::from_u128(0xfedc_ba98_7654_3210_8899_aabb_ccdd_eeff)),
+        side: if value.is_some() { OrderSide::Buy } else { OrderSide::Sell },
+        price: 250.5,
+        quantity: 0.125,
+        value,
+        fee,
+        maker: fee.is_none(),
+    }
+}
+
+#[test]
+fn an_execution_crosses_with_every_field_and_an_unknown_amount_stays_unknown() {
+    let handle = instance(LEDGER_ID);
+    let timestamps = stamps(3);
+    let (parameters, run) = (Json::Null, facts(3));
+    let fills = [fill(1, Some(31.3125), Some(0.03)), fill(2, None, None), fill(2, Some(0.0), Some(-0.01))];
+    let compute = |fills: &[Execution]| {
+        let inputs = Inputs::new(&timestamps).with_fills(fills);
+        let request = tool::encode_compute(&inputs, &context(&parameters, &run)).unwrap();
+        outputs_of(handle, Method::ToolCompute, request.as_bytes())
+    };
+
+    let expected = Table::new().text("fill", fills.iter().map(spelled).collect());
+    assert_eq!(compute(&fills).get("lines"), Some(&Value::Table(expected)));
+    // A run that traded nothing: the input is there and empty, and nothing of the last call is left.
+    let Some(Value::Table(none)) = compute(&[]).get("lines").cloned() else {
+        panic!("a table")
+    };
+    assert_eq!(none.rows(), 0);
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn the_executions_of_a_bar_follow_its_round_trips() {
+    let handle = instance(TALLY_ID);
+    let (parameters, run) = (Json::Null, facts(4));
+    let begin = tool::encode_begin(&context(&parameters, &run)).unwrap();
+    assert_eq!(call(handle, Method::ToolBegin, begin.as_bytes()).0, Status::Ok.as_raw());
+
+    let timestamps = stamps(4);
+    let closed = [trade(2, Some(1.0), false)];
+    let fills = [fill(2, Some(10.0), Some(0.5)), fill(2, Some(10.0), None), fill(3, Some(10.0), Some(0.25))];
+    let mut batch = BarBatch::new();
+    batch.push(&Bar::new(0, timestamps[0]).with_trades(&[]).with_fills(&[]));
+    batch.push(&Bar::new(1, timestamps[1]).with_trades(&closed).with_fills(&[]));
+    batch.push(&Bar::new(2, timestamps[2]).with_trades(&closed).with_fills(&fills[..2]));
+    batch.push(&Bar::new(3, timestamps[3]).with_trades(&[]).with_fills(&fills[2..]));
+    assert_eq!(call(handle, Method::ToolStep, batch.as_bytes()).0, Status::Ok.as_raw());
+
+    let outputs = outputs_of(handle, Method::ToolRead, &[]);
+    assert_eq!(outputs.scalar_value("fees"), Some(0.75));
+    assert_eq!(outputs.scalar_value("trades"), Some(2.0));
+    assert_eq!(outputs.get("fills"), Some(&Value::Series(vec![0.0, 0.0, 2.0, 1.0])));
+
+    // A batch cut inside the executions of its last bar is refused rather than read short.
+    let cut = &batch.as_bytes()[..batch.as_bytes().len() - 8];
+    assert_eq!(call(handle, Method::ToolStep, cut).0, Status::InvalidInput.as_raw());
+    unsafe { nt_instance_free(handle) };
 }
 
 #[test]

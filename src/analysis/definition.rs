@@ -112,7 +112,8 @@ pub enum Input {
     Drawdown,
     /// The closed round trips.
     Trades,
-    /// The executions.
+    /// The executions, each valued in the run's primary quote asset. See
+    /// [`Execution`](crate::analysis::Execution).
     Fills,
     /// The bars of the instruments the run read.
     Prices,
