@@ -115,7 +115,8 @@ pub enum Input {
     /// The executions, each valued in the run's primary quote asset. See
     /// [`Execution`](crate::analysis::Execution).
     Fills,
-    /// The bars of the instruments the run read.
+    /// The candles of the instruments the algorithm instance read. See
+    /// [`PriceSeries`](crate::analysis::PriceSeries).
     Prices,
     /// Benchmark returns on the return basis.
     Benchmark,

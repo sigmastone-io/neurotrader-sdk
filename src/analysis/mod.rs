@@ -62,8 +62,8 @@
 //!
 //! # What is not here
 //!
-//! Of the input vocabulary, `prices`, `signal` and `positions` can be declared and are not yet
-//! handed over, so a host reports a tool that declares one as not computable.
+//! Of the input vocabulary, `signal` and `positions` can be declared and are not yet handed over,
+//! so a host reports a tool that declares one as not computable.
 //!
 //! # A tool in a plugin
 //!
@@ -80,7 +80,7 @@ pub mod tool;
 
 pub use context::{Context, Refusal, RunFacts};
 pub use definition::{Convention, DeclarationError, Group, Input, Point, Resamplable, ToolDefinition, ToolId};
-pub use input::{Bar, Candidates, Execution, Inputs, Trade};
+pub use input::{Bar, Candidates, Execution, Inputs, PriceSeries, Trade};
 pub use output::{
     Better, Column, ColumnDeclaration, ColumnType, ContractViolation, Distribution, Headline, IntervalEstimate, MAX_SAMPLE, Mark, OutputDeclaration,
     OutputType, Outputs, Table, Unit, Value,

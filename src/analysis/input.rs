@@ -10,10 +10,11 @@
 //! the bars.
 
 use crate::analysis::definition::Input;
-use crate::quant::Timestamp;
+use crate::quant::{Interval, OHLC, Timestamp};
 use crate::trading::OrderSide;
 use crate::trading::order::OrderId;
 use neurotrader_market_data::TickerId;
+use std::borrow::Cow;
 
 /// One closed round trip: a lot from the fill that opened it to the fill that exhausted it.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,14 +61,50 @@ pub struct Execution {
     /// What changed hands, before the fee, in the run's primary quote asset. `None` where neither
     /// side of the instrument is that asset, since no price of the execution leads to it.
     pub value: Option<f64>,
-    /// The fee, in the run's primary quote asset and at the price of the execution. Negative where
-    /// the venue paid a rebate. `None` where it was charged in an asset the execution gives no price
-    /// for, or where the venue restated it afterwards. A tool says how it treats one; it does not
+    /// The fee, in the run's primary quote asset. Negative where the venue paid a rebate.
+    ///
+    /// A fee charged in either asset of the instrument is valued at the price of the execution. One
+    /// charged in a third asset, as Binance does where the account pays its fees in BNB, is valued
+    /// at the last price of that asset before the execution. `None` where no such price is known,
+    /// or where the venue restated the fee afterwards. A tool says how it treats one; it does not
     /// read it as zero.
     pub fee: Option<f64>,
+    /// Whether the run's equity bore the fee. It did not where the fee came out of a balance that
+    /// equity leaves out: equity counts only the assets the run trades, so a fee paid in BNB by a
+    /// run on BTCEUR lowered the account at the venue and not the curve. Adding such a fee back to
+    /// a figure taken from equity would count a cost that was never in it.
+    pub fee_in_equity: bool,
     /// Whether the order was resting on the book when it traded. Venues charge the two sides at
     /// different rates.
     pub maker: bool,
+}
+
+/// The candles of one instrument at one interval, as the algorithm instance read them.
+///
+/// An instance that reads an instrument at two intervals has a series for each. The candles are
+/// whole and in the order of their opening, and a period in which the venue had nothing to report
+/// is absent rather than filled in, so a tool that needs the time of a candle reads it from the
+/// candle and not from its position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriceSeries<'a> {
+    pub ticker: TickerId,
+    pub interval: Interval,
+    candles: Cow<'a, [OHLC]>,
+}
+
+impl<'a> PriceSeries<'a> {
+    /// The series over `candles`, borrowed or owned.
+    pub fn new(ticker: TickerId, interval: Interval, candles: impl Into<Cow<'a, [OHLC]>>) -> Self {
+        Self {
+            ticker,
+            interval,
+            candles: candles.into(),
+        }
+    }
+
+    pub fn candles(&self) -> &[OHLC] {
+        &self.candles
+    }
 }
 
 /// The declared inputs of one run, for a tool at [`Point::AfterRun`](crate::analysis::Point::AfterRun).
@@ -94,6 +131,7 @@ pub struct Inputs<'a> {
     pub(crate) risk_free: Option<&'a [f64]>,
     pub(crate) trades: Option<&'a [Trade]>,
     pub(crate) fills: Option<&'a [Execution]>,
+    pub(crate) prices: Option<&'a [PriceSeries<'a>]>,
 }
 
 impl<'a> Inputs<'a> {
@@ -151,6 +189,11 @@ impl<'a> Inputs<'a> {
         self
     }
 
+    pub fn with_prices(mut self, prices: &'a [PriceSeries<'a>]) -> Self {
+        self.prices = Some(prices);
+        self
+    }
+
     /// The time of each bar of the run. Always present, since a returned series is laid on it.
     pub fn timestamps(&self) -> &'a [Timestamp] {
         self.timestamps
@@ -202,6 +245,15 @@ impl<'a> Inputs<'a> {
     pub fn fills(&self) -> &'a [Execution] {
         self.fills.unwrap_or_else(|| undeclared(Input::Fills.as_str()))
     }
+
+    /// The candles the algorithm instance read over the bars of the run, one series for each of its
+    /// data sources and in their order.
+    ///
+    /// A candle is here if it closed by the close of the last bar, so a candle of a longer interval
+    /// that was still forming when the run ended is not.
+    pub fn prices(&self) -> &'a [PriceSeries<'a>] {
+        self.prices.unwrap_or_else(|| undeclared(Input::Prices.as_str()))
+    }
 }
 
 /// One bar of the run, for a tool at [`Point::PerBar`](crate::analysis::Point::PerBar).
@@ -223,6 +275,7 @@ pub struct Bar<'a> {
     pub(crate) period_risk_free: Option<Option<f64>>,
     pub(crate) trades: Option<&'a [Trade]>,
     pub(crate) fills: Option<&'a [Execution]>,
+    pub(crate) prices: Option<&'a [PriceSeries<'a>]>,
 }
 
 impl<'a> Bar<'a> {
@@ -239,6 +292,7 @@ impl<'a> Bar<'a> {
             period_risk_free: None,
             trades: None,
             fills: None,
+            prices: None,
         }
     }
 
@@ -285,6 +339,12 @@ impl<'a> Bar<'a> {
         self
     }
 
+    /// Supplies the candles that closed on this bar.
+    pub fn with_prices(mut self, prices: &'a [PriceSeries<'a>]) -> Self {
+        self.prices = Some(prices);
+        self
+    }
+
     /// The position of the bar in the run, from zero.
     pub fn index(&self) -> usize {
         self.index
@@ -327,6 +387,15 @@ impl<'a> Bar<'a> {
     /// The executions made on this bar, in the order the broker made them.
     pub fn fills(&self) -> &'a [Execution] {
         self.fills.unwrap_or_else(|| undeclared(Input::Fills.as_str()))
+    }
+
+    /// The candles that closed on this bar: the same series in the same order on every bar, each
+    /// with the candles of that bar alone.
+    ///
+    /// On the interval of the run that is one candle, or none where the venue had nothing to report.
+    /// A series of a longer interval has none on most bars.
+    pub fn prices(&self) -> &'a [PriceSeries<'a>] {
+        self.prices.unwrap_or_else(|| undeclared(Input::Prices.as_str()))
     }
 }
 

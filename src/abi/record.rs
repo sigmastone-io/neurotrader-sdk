@@ -64,6 +64,9 @@ pub enum AbiError {
 
     #[error("the header of a tool frame cannot be read: {0}")]
     BadHeader(String),
+
+    #[error("a price series is on an interval this build does not know: {0}")]
+    UnknownInterval(String),
 }
 
 /// The all-zero UUID, which is how every record spells "no id here".

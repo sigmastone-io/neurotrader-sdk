@@ -45,10 +45,10 @@ use crate::abi::plugin::{refuse, write_out};
 use crate::abi::record::AbiError;
 use crate::abi::status::Status;
 use crate::analysis::{
-    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Execution, Inputs, IntervalEstimate, Outputs, PerBar, RunFacts, Table,
-    Trade, Value,
+    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Execution, Inputs, IntervalEstimate, Outputs, PerBar, PriceSeries,
+    RunFacts, Table, Trade, Value,
 };
-use crate::quant::Timestamp;
+use crate::quant::{Interval, OHLC, Timestamp};
 use crate::trading::OrderSide;
 use crate::trading::order::OrderId;
 use neurotrader_market_data::TickerId;
@@ -66,6 +66,12 @@ const TRADE_WORDS: usize = 8;
 /// The words of one execution.
 const FILL_WORDS: usize = 10;
 
+/// The words of one candle of a price series.
+const CANDLE_WORDS: usize = 11;
+
+/// The words a price series begins with: the instrument in two, the interval, the number of candles.
+const SERIES_WORDS: usize = 4;
+
 /// The words of one bar before its round trips and its executions.
 const BAR_WORDS: usize = 10;
 
@@ -78,6 +84,9 @@ const FILL_SELL: u64 = 1;
 const FILL_MAKER: u64 = 1 << 1;
 const FILL_VALUE: u64 = 1 << 2;
 const FILL_FEE: u64 = 1 << 3;
+/// The fee is one the run's equity did not bear. Spelt as the exception, so that a fee from a host
+/// built before there was the distinction is read as one that it did.
+const FILL_FEE_OUTSIDE: u64 = 1 << 4;
 
 const BAR_EQUITY: u64 = 1;
 const BAR_DRAWDOWN: u64 = 1 << 1;
@@ -94,6 +103,8 @@ const BAR_TRADES: u64 = 1 << 10;
 /// the flag there is no such word, so a host that lends a tool no executions sends the bars a
 /// library built before there were any can read.
 const BAR_FILLS: u64 = 1 << 11;
+/// After those come a word with the number of price series, then the series, under the same rule.
+const BAR_PRICES: u64 = 1 << 12;
 
 // ---------------------------------------------------------------------------------------------
 // The frame.
@@ -150,6 +161,14 @@ impl Writer {
         for fill in fills {
             push_fill(&mut self.words, fill);
         }
+    }
+
+    fn prices(&mut self, prices: &[PriceSeries<'_>]) {
+        let before = self.words.len();
+        for series in prices {
+            push_series(&mut self.words, series);
+        }
+        self.arrays.push(self.words.len() - before);
     }
 
     fn finish<T: Serialize>(self, body: T) -> Result<Frame, AbiError> {
@@ -258,6 +277,9 @@ fn push_fill(words: &mut Vec<u64>, fill: &Execution) {
     if fill.fee.is_some() {
         flags |= FILL_FEE;
     }
+    if !fill.fee_in_equity {
+        flags |= FILL_FEE_OUTSIDE;
+    }
     words.push(fill.timestamp.timestamp_micros() as u64);
     words.extend(id_words(&fill.ticker));
     words.extend(id_words(&fill.order));
@@ -280,8 +302,124 @@ fn read_fill(words: &[u64]) -> Result<Execution, AbiError> {
         quantity: f64::from_bits(words[6]),
         value: optional(FILL_VALUE, words[7]),
         fee: optional(FILL_FEE, words[8]),
+        fee_in_equity: flags & FILL_FEE_OUTSIDE == 0,
         maker: flags & FILL_MAKER != 0,
     })
+}
+
+/// An interval as the bytes of its name, which is at most three long. A name rather than a number,
+/// so that the list of intervals can change without one being read as another.
+fn interval_word(interval: Interval) -> u64 {
+    let name = interval.as_str().as_bytes();
+    let mut bytes = [0u8; WORD];
+    bytes[..name.len()].copy_from_slice(name);
+    u64::from_ne_bytes(bytes)
+}
+
+fn read_interval(word: u64) -> Result<Interval, AbiError> {
+    let bytes = word.to_ne_bytes();
+    let name = String::from_utf8_lossy(&bytes);
+    let name = name.trim_end_matches('\0');
+    name.parse().map_err(|()| AbiError::UnknownInterval(name.to_owned()))
+}
+
+fn push_series(words: &mut Vec<u64>, series: &PriceSeries<'_>) {
+    words.reserve(SERIES_WORDS + series.candles().len() * CANDLE_WORDS);
+    words.extend(id_words(&series.ticker));
+    words.push(interval_word(series.interval));
+    words.push(series.candles().len() as u64);
+    for candle in series.candles() {
+        words.extend([
+            candle.open_time().timestamp_micros() as u64,
+            candle.open().to_bits(),
+            candle.high().to_bits(),
+            candle.low().to_bits(),
+            candle.close().to_bits(),
+            candle.volume().to_bits(),
+            candle.close_time().timestamp_micros() as u64,
+            candle.quote_asset_volume().to_bits(),
+            candle.number_of_trades(),
+            candle.taker_buy_base_asset_volume().to_bits(),
+            candle.taker_buy_quote_asset_volume().to_bits(),
+        ]);
+    }
+}
+
+fn read_candle(words: &[u64]) -> Result<OHLC, AbiError> {
+    Ok(OHLC::new(
+        time(words[0])?,
+        f64::from_bits(words[1]),
+        f64::from_bits(words[2]),
+        f64::from_bits(words[3]),
+        f64::from_bits(words[4]),
+        f64::from_bits(words[5]),
+        time(words[6])?,
+        f64::from_bits(words[7]),
+        words[8],
+        f64::from_bits(words[9]),
+        f64::from_bits(words[10]),
+    ))
+}
+
+/// The price series of one call or one bar, decoded. The candles of all of them are in one vector,
+/// since that is the memory worth keeping from one bar to the next.
+#[derive(Default)]
+struct Prices {
+    candles: Vec<OHLC>,
+    /// The instrument, the interval and the position after the last candle of each series.
+    heads: Vec<(TickerId, Interval, usize)>,
+}
+
+impl Prices {
+    fn clear(&mut self) {
+        self.candles.clear();
+        self.heads.clear();
+    }
+
+    /// Reads one series from the front of `words` and answers what follows it, or the number of
+    /// words that are missing.
+    fn take<'a>(&mut self, words: &'a [u64]) -> Result<&'a [u64], Cut> {
+        let Some((head, rest)) = words.split_at_checked(SERIES_WORDS) else {
+            return Err(Cut::Short(SERIES_WORDS - words.len()));
+        };
+        let length = (head[3] as usize).saturating_mul(CANDLE_WORDS);
+        let Some((candles, rest)) = rest.split_at_checked(length) else {
+            return Err(Cut::Short(length - rest.len()));
+        };
+        let interval = read_interval(head[2]).map_err(Cut::Unreadable)?;
+        for words in candles.as_chunks::<CANDLE_WORDS>().0 {
+            self.candles.push(read_candle(words).map_err(Cut::Unreadable)?);
+        }
+        self.heads.push((TickerId::from(read_id(&head[..2])), interval, self.candles.len()));
+        Ok(rest)
+    }
+
+    fn series(&self) -> Vec<PriceSeries<'_>> {
+        let mut from = 0;
+        self.heads
+            .iter()
+            .map(|&(ticker, interval, to)| PriceSeries::new(ticker, interval, &self.candles[std::mem::replace(&mut from, to)..to]))
+            .collect()
+    }
+}
+
+/// Why a price series could not be read.
+enum Cut {
+    /// The payload ends this many words before the series does.
+    Short(usize),
+    Unreadable(AbiError),
+}
+
+impl Cut {
+    fn within(self, payload: usize) -> AbiError {
+        match self {
+            Cut::Short(words) => AbiError::LengthMismatch {
+                expected: words.saturating_mul(WORD).saturating_add(payload),
+                actual: payload,
+            },
+            Cut::Unreadable(error) => error,
+        }
+    }
 }
 
 fn time(word: u64) -> Result<Timestamp, AbiError> {
@@ -406,6 +544,7 @@ const BENCHMARK: &str = "benchmark";
 const RISK_FREE: &str = "risk_free";
 const TRADES: &str = "trades";
 const FILLS: &str = "fills";
+const PRICES: &str = "prices";
 
 /// The payload of [`Method::ToolCompute`] for a tool at the point `after_run`. The host's half.
 pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Frame, AbiError> {
@@ -437,6 +576,10 @@ pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Fram
     if let Some(fills) = inputs.fills {
         names.push(FILLS.to_owned());
         writer.fills(fills);
+    }
+    if let Some(prices) = inputs.prices {
+        names.push(PRICES.to_owned());
+        writer.prices(prices);
     }
     writer.finish(Request {
         context: ContextBody::of(context),
@@ -529,6 +672,9 @@ impl BarBatch {
         if bar.fills.is_some() {
             flags |= BAR_FILLS;
         }
+        if bar.prices.is_some() {
+            flags |= BAR_PRICES;
+        }
         let trades = bar.trades.unwrap_or(&[]);
 
         self.words.push(bar.index as u64);
@@ -548,6 +694,12 @@ impl BarBatch {
             self.words.push(fills.len() as u64);
             for fill in fills {
                 push_fill(&mut self.words, fill);
+            }
+        }
+        if let Some(prices) = bar.prices {
+            self.words.push(prices.len() as u64);
+            for series in prices {
+                push_series(&mut self.words, series);
             }
         }
         self.bars += 1;
@@ -605,6 +757,17 @@ fn each_bar(payload: &[u8], rows: &mut Rows, mut step: impl FnMut(&Bar<'_>)) -> 
             }
             (raw_fills, rest) = tail.split_at(fill_words);
         }
+        rows.prices.clear();
+        if flags & BAR_PRICES != 0 {
+            let Some((&count, tail)) = rest.split_first() else {
+                return Err(short(rest, 1));
+            };
+            rest = tail;
+            for _ in 0..count {
+                rest = rows.prices.take(rest).map_err(|cut| cut.within(payload.len()))?;
+            }
+        }
+        let prices = rows.prices.series();
 
         let closed = |present: u64, word: u64| (flags & present != 0).then(|| f64::from_bits(word));
         let mut bar = Bar::new(head[0] as usize, time(head[1])?);
@@ -633,6 +796,9 @@ fn each_bar(payload: &[u8], rows: &mut Rows, mut step: impl FnMut(&Bar<'_>)) -> 
         if flags & BAR_FILLS != 0 {
             read_fills(raw_fills, &mut rows.fills)?;
             bar = bar.with_fills(&rows.fills);
+        }
+        if flags & BAR_PRICES != 0 {
+            bar = bar.with_prices(&prices);
         }
         step(&bar);
     }
@@ -847,6 +1013,7 @@ impl Stamps {
 struct Rows {
     trades: Vec<Trade>,
     fills: Vec<Execution>,
+    prices: Prices,
 }
 
 /// One live tool instance, and what its calls reuse.
@@ -958,7 +1125,7 @@ fn after_run(
     }
 
     let mut series: [Option<&[f64]>; 6] = [None; 6];
-    let (mut has_stamps, mut has_period_ends, mut has_trades, mut has_fills) = (false, false, false, false);
+    let (mut has_stamps, mut has_period_ends, mut has_trades, mut has_fills, mut has_prices) = (false, false, false, false, false);
     for (name, array) in request.inputs.iter().zip(arrays) {
         match name.as_str() {
             TIMESTAMPS => {
@@ -982,6 +1149,14 @@ fn after_run(
             FILLS => {
                 read_fills(array, &mut rows.fills).map_err(Failure::Input)?;
                 has_fills = true;
+            }
+            PRICES => {
+                rows.prices.clear();
+                let mut rest = array;
+                while !rest.is_empty() {
+                    rest = rows.prices.take(rest).map_err(|cut| Failure::Input(cut.within(payload.len())))?;
+                }
+                has_prices = true;
             }
             // An input a later host hands over and this build has no name for.
             _ => {}
@@ -1018,6 +1193,10 @@ fn after_run(
     }
     if has_fills {
         inputs = inputs.with_fills(&rows.fills);
+    }
+    let prices = if has_prices { rows.prices.series() } else { Vec::new() };
+    if has_prices {
+        inputs = inputs.with_prices(&prices);
     }
 
     tool.compute(&inputs, &request.context.context()).map(Some).map_err(Failure::Refused)

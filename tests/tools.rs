@@ -16,10 +16,11 @@ use neurotrader_sdk::abi::frame::AlignedBuffer;
 use neurotrader_sdk::abi::tool::{self, BarBatch};
 use neurotrader_sdk::abi::{Manifest, Method, Status};
 use neurotrader_sdk::analysis::{
-    AcrossRuns, AfterRun, Bar, Candidates, ColumnDeclaration, ColumnType, Context, Distribution, Execution, Group, Input, Inputs, IntervalEstimate,
-    OutputDeclaration, OutputType, Outputs, PerBar, Point, Refusal, RunFacts, Table, ToolDefinition, ToolId, Trade, Unit, Value,
+    AcrossRuns, AfterRun, Bar, Candidates, Column, ColumnDeclaration, ColumnType, Context, Distribution, Execution, Group, Input, Inputs,
+    IntervalEstimate, OutputDeclaration, OutputType, Outputs, PerBar, Point, PriceSeries, Refusal, RunFacts, Table, ToolDefinition, ToolId, Trade,
+    Unit, Value,
 };
-use neurotrader_sdk::quant::{Interval, Timestamp};
+use neurotrader_sdk::quant::{Interval, OHLC, Timestamp};
 use neurotrader_sdk::trading::OrderSide;
 use neurotrader_sdk::trading::order::OrderId;
 
@@ -28,6 +29,8 @@ const RUNNING_ID: u128 = 0x5102;
 const SPREAD_ID: u128 = 0x5103;
 const LEDGER_ID: u128 = 0x5104;
 const TALLY_ID: u128 = 0x5105;
+const QUOTES_ID: u128 = 0x5106;
+const TAPE_ID: u128 = 0x5107;
 
 fn output(name: &str, kind: OutputType) -> OutputDeclaration {
     OutputDeclaration {
@@ -288,6 +291,85 @@ impl PerBar for Tally {
     }
 }
 
+/// What a price series held, with every field of every candle, as one line of text.
+fn written(series: &PriceSeries<'_>) -> String {
+    format!("{:?}", series)
+}
+
+fn text_table(name: &str) -> OutputDeclaration {
+    OutputDeclaration {
+        columns: vec![ColumnDeclaration {
+            name: "series".to_owned(),
+            label: "Series".to_owned(),
+            kind: ColumnType::Text,
+            unit: Unit::None,
+        }],
+        ..output(name, OutputType::Table)
+    }
+}
+
+/// A tool at the point `after_run` that writes out the price series it was handed.
+struct Quotes;
+
+impl Quotes {
+    fn definition() -> ToolDefinition {
+        definition(QUOTES_ID, "Quotes", Point::AfterRun, vec![Input::Prices], vec![text_table("lines")])
+    }
+
+    fn new() -> Self {
+        Quotes
+    }
+}
+
+impl AfterRun for Quotes {
+    fn compute(&self, inputs: &Inputs<'_>, _context: &Context<'_>) -> Result<Outputs, Refusal> {
+        let mut outputs = Outputs::new();
+        outputs.table("lines", Table::new().text("series", inputs.prices().iter().map(written).collect()));
+        Ok(outputs)
+    }
+}
+
+/// A tool at the point `per_bar` that writes out the executions and the price series of each bar,
+/// which follow one another in the frame.
+#[derive(Default)]
+struct Tape {
+    lines: Vec<String>,
+}
+
+impl Tape {
+    fn definition() -> ToolDefinition {
+        definition(
+            TAPE_ID,
+            "Tape",
+            Point::PerBar,
+            vec![Input::Fills, Input::Prices],
+            vec![text_table("lines")],
+        )
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PerBar for Tape {
+    fn begin(&mut self, _context: &Context<'_>) -> Result<(), Refusal> {
+        self.lines.clear();
+        Ok(())
+    }
+
+    fn step(&mut self, bar: &Bar<'_>) {
+        self.lines.push(format!("{} {}", bar.index(), bar.fills().len()));
+        self.lines.extend(bar.prices().iter().map(written));
+    }
+
+    fn read(&self) -> Outputs {
+        let mut outputs = Outputs::new();
+        outputs.table("lines", Table::new().text("series", self.lines.clone()));
+        outputs
+    }
+}
+
 /// A tool at the point `across_runs`: how far the chosen candidate's total is above the mean total.
 struct Spread;
 
@@ -322,8 +404,8 @@ impl AcrossRuns for Spread {
 }
 
 neurotrader_sdk::export_plugin! {
-    after_run: [Summary, Ledger],
-    per_bar: [Running, Tally],
+    after_run: [Summary, Ledger, Quotes],
+    per_bar: [Running, Tally, Tape],
     across_runs: [Spread],
 }
 
@@ -419,8 +501,8 @@ fn the_manifest_lists_the_tools_and_no_algorithm() {
 
     assert!(manifest.algorithms.is_empty());
     let names: Vec<&str> = manifest.tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["Summary", "Ledger", "Running", "Tally", "Spread"]);
-    assert_eq!(manifest.tools[2].point, Point::PerBar);
+    assert_eq!(names, ["Summary", "Ledger", "Quotes", "Running", "Tally", "Tape", "Spread"]);
+    assert_eq!(manifest.tools[3].point, Point::PerBar);
 }
 
 #[test]
@@ -496,6 +578,7 @@ fn fill(day: i64, value: Option<f64>, fee: Option<f64>) -> Execution {
         quantity: 0.125,
         value,
         fee,
+        fee_in_equity: day != 2,
         maker: fee.is_none(),
     }
 }
@@ -545,6 +628,96 @@ fn the_executions_of_a_bar_follow_its_round_trips() {
     assert_eq!(outputs.get("fills"), Some(&Value::Series(vec![0.0, 0.0, 2.0, 1.0])));
 
     // A batch cut inside the executions of its last bar is refused rather than read short.
+    let cut = &batch.as_bytes()[..batch.as_bytes().len() - 8];
+    assert_eq!(call(handle, Method::ToolStep, cut).0, Status::InvalidInput.as_raw());
+    unsafe { nt_instance_free(handle) };
+}
+
+/// A candle in which no two fields are alike.
+fn candle(day: i64, seed: f64) -> OHLC {
+    let opened = start() + Duration::days(day);
+    OHLC::new(
+        opened,
+        seed + 1.0,
+        seed + 2.0,
+        seed + 3.0,
+        seed + 4.0,
+        seed + 5.0,
+        opened + Duration::milliseconds(86_399_999),
+        seed + 6.0,
+        seed as u64 + 7,
+        seed + 8.0,
+        seed + 9.0,
+    )
+}
+
+fn instrument(seed: u128) -> TickerId {
+    TickerId::from(Uuid::from_u128(0x0123_4567_89ab_cdef_0011_2233_4455_0000 + seed))
+}
+
+fn lines(outputs: &Outputs) -> Vec<String> {
+    let Some(Value::Table(table)) = outputs.get("lines") else {
+        panic!("a table")
+    };
+    match &table.columns()[0].1 {
+        Column::Text(cells) => cells.clone(),
+        other => panic!("text, not {other:?}"),
+    }
+}
+
+#[test]
+fn the_price_series_cross_in_their_order_with_every_field_of_every_candle() {
+    let handle = instance(QUOTES_ID);
+    let timestamps = stamps(3);
+    let (parameters, run) = (Json::Null, facts(3));
+    let compute = |prices: &[PriceSeries<'_>]| {
+        let inputs = Inputs::new(&timestamps).with_prices(prices);
+        let request = tool::encode_compute(&inputs, &context(&parameters, &run)).unwrap();
+        lines(&outputs_of(handle, Method::ToolCompute, request.as_bytes()))
+    };
+
+    let daily = [candle(0, 10.0), candle(1, 20.0), candle(2, 30.0)];
+    let prices = [
+        PriceSeries::new(instrument(2), Interval::OneDay, &daily[..]),
+        // The same instrument again at another interval, then one that had no candle.
+        PriceSeries::new(instrument(2), Interval::OneMonth, vec![candle(0, 40.0)]),
+        PriceSeries::new(instrument(1), Interval::OneWeek, vec![]),
+    ];
+    assert_eq!(compute(&prices), prices.iter().map(written).collect::<Vec<_>>());
+    // Nothing of the last call is left.
+    assert_eq!(compute(&[]), Vec::<String>::new());
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn the_candles_of_a_bar_follow_its_executions() {
+    let handle = instance(TAPE_ID);
+    let (parameters, run) = (Json::Null, facts(2));
+    let begin = tool::encode_begin(&context(&parameters, &run)).unwrap();
+    assert_eq!(call(handle, Method::ToolBegin, begin.as_bytes()).0, Status::Ok.as_raw());
+
+    let timestamps = stamps(2);
+    let fills = [fill(1, Some(10.0), Some(0.5))];
+    let daily = [candle(0, 10.0), candle(1, 20.0)];
+    let on = |bar: usize, whole: bool| {
+        [
+            PriceSeries::new(instrument(1), Interval::OneDay, &daily[bar..bar + 1]),
+            PriceSeries::new(instrument(1), Interval::ThreeDays, if whole { &daily[..1] } else { &[] }),
+        ]
+    };
+    let (first, second) = (on(0, false), on(1, true));
+    let mut batch = BarBatch::new();
+    batch.push(&Bar::new(0, timestamps[0]).with_fills(&[]).with_prices(&first));
+    batch.push(&Bar::new(1, timestamps[1]).with_fills(&fills).with_prices(&second));
+    assert_eq!(call(handle, Method::ToolStep, batch.as_bytes()).0, Status::Ok.as_raw());
+
+    let mut expected = vec!["0 0".to_owned()];
+    expected.extend(first.iter().map(written));
+    expected.push("1 1".to_owned());
+    expected.extend(second.iter().map(written));
+    assert_eq!(lines(&outputs_of(handle, Method::ToolRead, &[])), expected);
+
+    // A batch cut inside the candles of its last bar is refused rather than read short.
     let cut = &batch.as_bytes()[..batch.as_bytes().len() - 8];
     assert_eq!(call(handle, Method::ToolStep, cut).0, Status::InvalidInput.as_raw());
     unsafe { nt_instance_free(handle) };

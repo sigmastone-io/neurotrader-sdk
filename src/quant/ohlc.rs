@@ -4,7 +4,7 @@
 use crate::quant::Timestamp;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OHLC {
     open_time: Timestamp,
     open: f64,
