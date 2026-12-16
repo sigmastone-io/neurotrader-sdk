@@ -1,0 +1,23 @@
+{
+  "account": {
+    "assets": 0.0,
+    "equity": 0.0,
+    "has_settlement": 0,
+    "leverage_levels": [],
+    "liabilities": 0.0,
+    "liquidated": 0,
+    "liquidation_level": "NaN",
+    "margin_account": 0,
+    "margin_call": 0,
+    "margin_call_level": "NaN",
+    "margin_level": "Infinity",
+    "normal_level": "NaN",
+    "settled_cash": 0.0,
+    "unsettled_cash": 0.0
+  },
+  "candles": [],
+  "holdings": [],
+  "indicators": [],
+  "liabilities": [],
+  "orders": []
+}

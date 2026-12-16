@@ -50,6 +50,7 @@ pub mod manifest;
 pub mod method;
 pub mod plugin;
 pub mod record;
+pub mod setup;
 pub mod status;
 pub mod tool;
 
@@ -57,6 +58,7 @@ pub use frame::{FillsHeader, StepReplyHeader, StepRequestHeader};
 pub use manifest::Manifest;
 pub use method::Method;
 pub use record::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView};
+pub use setup::SetupRequest;
 pub use status::Status;
 
 /// The version of the waist itself: the symbol set, the method tags, and the record layouts.
@@ -87,4 +89,7 @@ pub use status::Status;
 /// unsettled figures, so an older host's zeros read as cash that settles at once. The `Day`
 /// time-in-force took the next free tag: a plugin built before it never places a `Day` order, and
 /// a plugin is only shown its own orders, so it never meets the tag either.
+///
+/// Indicators computed by the host arrived the same way. An algorithm asks for them in its `Definition`, and only one that does is sent the
+/// other payload of `Setup` and the values behind the liabilities of a `Step`.
 pub const ABI_VERSION: u32 = 2;

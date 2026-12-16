@@ -60,5 +60,5 @@ pub use kind::{Kind, Output, Placement};
 pub use macd::{MACD, MACDConfig, Macd};
 pub use roc::{ROC, ROCConfig};
 pub use rsi::{RSI, RSIConfig};
-pub use set::{Descriptor, Handle, IndicatorSet};
+pub use set::{Descriptor, Handle, IndicatorSet, SeriesEntry};
 pub use sma::{SMA, SMAConfig};

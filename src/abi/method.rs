@@ -31,6 +31,9 @@ pub enum Method {
     /// bare `f64` array in declaration order, and a host that merely assumed that order would record
     /// one series under another's name and never fail; instead it compares this list against the one
     /// it derives from the declaration itself, once, before the first candle.
+    ///
+    /// For an algorithm with [`host_indicators`](crate::quant::algorithm::Definition::host_indicators) set, in: a
+    /// [`SetupRequest`](super::SetupRequest), as JSON. Out: nothing, since the host wrote the list.
     Setup = 2,
 
     /// In: [`StepRequestHeader`](super::StepRequestHeader) and its arrays. Out:
@@ -51,9 +54,12 @@ pub enum Method {
     /// The whole envelope, not the algorithm's half: a plugin's indicators live on the plugin's
     /// side, so the plugin is what fills the second half in. See
     /// [`Adapter::capture`](crate::quant::algorithm::Adapter::capture).
+    ///
+    /// For an algorithm with [`host_indicators`](crate::quant::algorithm::Definition::host_indicators) set, the algorithm's own state with
+    /// no envelope around it: the indicators are on the host's side, so the host writes the envelope.
     StoreState = 6,
 
-    /// In: the envelope `StoreState` produced. Out: nothing, or a refusal message.
+    /// In: what `StoreState` produced. Out: nothing, or a refusal message.
     RestoreState = 7,
     /// In: a [`FillsHeader`](super::FillsHeader) and its [`NtFill`](super::NtFill) array. Out:
     /// nothing. The second method that speaks records rather than JSON, for the same reason `Step`

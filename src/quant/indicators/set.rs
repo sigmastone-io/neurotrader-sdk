@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Sigmastone OÜ
 // SPDX-License-Identifier: MPL-2.0
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use neurotrader_market_data::{Ticker, TickerId};
@@ -50,7 +51,7 @@ struct Series {
     /// The declared name, without the output or ticker suffixes a series name adds.
     name: String,
     /// Which output of the indicator this is, or `None` for a kind that produces a single value.
-    output: Option<&'static str>,
+    output: Option<Cow<'static, str>>,
     /// What this series is called on the wire and in the run's output file.
     column: String,
     label: String,
@@ -80,6 +81,25 @@ pub struct IndicatorSet {
     /// Declared name to every series it produced, in declaration order. One per output for a `first`
     /// or explicit source, one per output per ticker for a fan-out.
     by_name: HashMap<String, Vec<usize>>,
+    /// The values of a [`supplied`](Self::supplied) set, one per series, and `None` for a set that computes its own.
+    supplied: Option<Vec<f64>>,
+}
+
+/// One series of a set, as a host describes it to a plugin whose indicators the host computes.
+///
+/// The host composes the column names, so the plugin is told them instead of repeating the rules; and the position in the list is the
+/// position of the value in every [`Step`](crate::abi::Method::Step) that follows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeriesEntry {
+    /// The name the series is stored under, with its output and its ticker where it has them: `bb.upper@BTCEUR`.
+    pub column: String,
+    /// The name the declaration gave the indicator: `bb`.
+    pub name: String,
+    /// Which output of the indicator it is, or absent for a kind that produces one value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    /// The ticker it is computed from.
+    pub ticker: TickerId,
 }
 
 /// One indicator's worth of what a pause has to keep: the indicator itself, and the values it last
@@ -138,7 +158,7 @@ impl IndicatorSet {
                     by_name.entry(entry.name.clone()).or_default().push(series.len());
                     series.push(Series {
                         name: entry.name.clone(),
-                        output: output.suffix,
+                        output: output.suffix.map(Cow::Borrowed),
                         column,
                         label: label(entry, output.suffix, symbol),
                         placement: output.placement,
@@ -150,7 +170,71 @@ impl IndicatorSet {
             }
         }
 
-        Ok(Self { bindings, series, by_name })
+        Ok(Self {
+            bindings,
+            series,
+            by_name,
+            supplied: None,
+        })
+    }
+
+    /// A set whose values arrive from the host and are not computed here.
+    ///
+    /// What a plugin holds when the host computes its indicators: the same handles, looked up by the same names, over values that
+    /// [`supply`](Self::supply) puts in place before every step. So an algorithm reads its indicators in one way whoever computes them.
+    /// Such a set has nothing to feed, to capture or to restore, since all three are the host's.
+    pub fn supplied(entries: Vec<SeriesEntry>) -> Self {
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        let values = vec![f64::NAN; entries.len()];
+        let series = entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                by_name.entry(entry.name.clone()).or_default().push(index);
+                Series {
+                    name: entry.name,
+                    output: entry.output.map(Cow::Owned),
+                    label: entry.column.clone(),
+                    column: entry.column,
+                    // How a series is drawn is the host's to know, and it does not ask this set.
+                    placement: Placement::Overlay,
+                    ticker: entry.ticker,
+                    bound: 0,
+                    slot: index,
+                }
+            })
+            .collect();
+        Self {
+            bindings: Vec::new(),
+            series,
+            by_name,
+            supplied: Some(values),
+        }
+    }
+
+    /// Puts this step's values in place, in the order of the entries the set was made from. Says whether it took them: a set that
+    /// computes its own takes none, and a list of another length would give every value after the gap another series' name.
+    pub fn supply(&mut self, values: &[f64]) -> bool {
+        match self.supplied.as_mut() {
+            Some(held) if held.len() == values.len() => {
+                held.copy_from_slice(values);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The series of this set as a host describes them to a plugin, in the order of [`values`](Self::values).
+    pub fn entries(&self) -> Vec<SeriesEntry> {
+        self.series
+            .iter()
+            .map(|series| SeriesEntry {
+                column: series.column.clone(),
+                name: series.name.clone(),
+                output: series.output.as_deref().map(str::to_owned),
+                ticker: series.ticker,
+            })
+            .collect()
     }
 
     /// Whether a declaration would build against these tickers, without keeping the result. What
@@ -192,13 +276,13 @@ impl IndicatorSet {
     /// `None` for a name that was fanned out over several tickers, which leaves the output named and
     /// the ticker not.
     pub fn handle_output(&self, name: &str, output: &str) -> Option<Handle> {
-        self.only(name, |series| series.output == Some(output))
+        self.only(name, |series| series.output.as_deref() == Some(output))
     }
 
     /// The handle for one named output of a declared name on one particular ticker: the fully
     /// qualified form, and the only one that resolves a multi-output indicator under a fan-out.
     pub fn handle_output_on(&self, name: &str, output: &str, ticker: &TickerId) -> Option<Handle> {
-        self.only(name, |series| series.output == Some(output) && series.ticker == *ticker)
+        self.only(name, |series| series.output.as_deref() == Some(output) && series.ticker == *ticker)
     }
 
     /// The one series of `name` matching `wanted`, or `None` if there is not exactly one.
@@ -215,8 +299,14 @@ impl IndicatorSet {
     /// The latest value behind a handle. `NaN` while the indicator is warming up, which is a value
     /// the strategy is expected to test for rather than an error.
     pub fn value(&self, handle: Handle) -> f64 {
-        let series = &self.series[handle.0];
-        self.bindings[series.bound].values[series.slot]
+        self.read(&self.series[handle.0])
+    }
+
+    fn read(&self, series: &Series) -> f64 {
+        match &self.supplied {
+            Some(values) => values[series.slot],
+            None => self.bindings[series.bound].values[series.slot],
+        }
     }
 
     /// The latest value of a name that produced exactly one series.
@@ -247,7 +337,13 @@ impl IndicatorSet {
     /// The current values, in the same order as [`columns`](Self::columns). One row of the run's
     /// indicator file.
     pub fn values(&self) -> Vec<f64> {
-        self.series.iter().map(|series| self.bindings[series.bound].values[series.slot]).collect()
+        self.series.iter().map(|series| self.read(series)).collect()
+    }
+
+    /// The same row, into a buffer the caller keeps: a host sends it with every candle.
+    pub fn values_into(&self, out: &mut Vec<f64>) {
+        out.clear();
+        out.extend(self.series.iter().map(|series| self.read(series)));
     }
 
     /// What a chart needs to draw these series: the column they are stored under, what to call them,
@@ -258,7 +354,7 @@ impl IndicatorSet {
             .map(|series| Descriptor {
                 column: &series.column,
                 name: &series.name,
-                output: series.output,
+                output: series.output.as_deref(),
                 label: &series.label,
                 placement: series.placement,
                 ticker: series.ticker,
@@ -347,7 +443,7 @@ pub struct Descriptor<'a> {
     pub column: &'a str,
     pub name: &'a str,
     /// Which output of the declared indicator this is, or `None` where the kind produces one value.
-    pub output: Option<&'static str>,
+    pub output: Option<&'a str>,
     pub label: &'a str,
     pub placement: Placement,
     pub ticker: TickerId,

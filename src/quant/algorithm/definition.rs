@@ -60,4 +60,17 @@ pub struct Definition {
     /// [`Slots::assign`](crate::quant::algorithm::Slots::assign) in `validate` and `setup`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slots: Option<Slots>,
+
+    /// Whether the host computes the indicators this algorithm declares, and not the library it is in.
+    ///
+    /// For an algorithm that is not written in Rust, which has no [`IndicatorSet`](crate::quant::indicators::IndicatorSet) to compute
+    /// them with. The host asks such an instance for its declaration ([`Method::Indicators`](crate::abi::Method::Indicators)), builds
+    /// the set itself, sends [`Method::Setup`](crate::abi::Method::Setup) a [`SetupRequest`](crate::abi::SetupRequest) in place of the
+    /// bare tickers, and puts the values behind every [`Method::Step`](crate::abi::Method::Step). There is then one implementation of
+    /// each indicator, whatever language an algorithm is written in.
+    ///
+    /// `false`, and absent from the JSON, is an algorithm that computes its own, as every plugin did before this field existed. A Rust
+    /// algorithm may ask for it as well, and is written no differently: its values appear in the set it already reads them from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_indicators: bool,
 }

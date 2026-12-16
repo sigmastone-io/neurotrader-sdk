@@ -98,6 +98,12 @@ exactly the name the declaration gave it. `source` decides which ticker feeds an
 zero is a plausible value and a consumer cannot tell it apart from a real one. Test for finiteness
 before you trade on it.
 
+**Who computes them is the author's choice.** By default the set lives in the plugin and is fed there. With
+`host_indicators: true` in its `Definition`, an algorithm has the engine compute the same declaration and send the
+values with each step. `setup` and `step` read them in the same way. The engine can then warm the algorithm up before a
+live run without asking it for a decision, and a plugin written in another language needs no indicator library. The
+binary frames such a plugin reads and writes are recorded with their values in [`frames/`](frames).
+
 ## Instrument slots
 
 An algorithm that reads more than one instrument has to know which ticker is which. It may declare
@@ -177,6 +183,7 @@ impl Crossover {
                 parameter_schema: None,
                 indicators: None,
                 slots: None,
+                host_indicators: false,
             },
             indicators: IndicatorSet::default(),
             fast: None,
