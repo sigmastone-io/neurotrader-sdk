@@ -1,0 +1,3 @@
+# Recorded payloads, compared byte for byte.
+frames/*.bin binary
+frames/*.json text eol=lf

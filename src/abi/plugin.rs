@@ -28,11 +28,13 @@ use crate::abi::frame;
 use crate::abi::manifest::Manifest;
 use crate::abi::method::Method;
 use crate::abi::record::{AbiError, NtAction};
+use crate::abi::setup::SetupRequest;
 use crate::abi::status::Status;
 use crate::abi::tool;
 use crate::analysis::{ToolDefinition, ToolId};
 use crate::quant::OHLC;
-use crate::quant::algorithm::{Adapter, AlgorithmId, Definition};
+use crate::quant::algorithm::{Adapter, AlgorithmError, AlgorithmId, Definition};
+use crate::quant::indicators::{IndicatorError, IndicatorSet};
 use crate::trading::{AccountView, Holding, Order};
 
 /// Stamped at the head of every [`Instance`] so that a handle which is merely stale or wrong, rather
@@ -70,6 +72,10 @@ pub struct Instance {
     /// keeps the reply, and the host's retry is served from here without the algorithm being
     /// touched.
     reply_pending: bool,
+
+    /// How many series the host listed at `Setup`, for an algorithm whose indicators the host computes, and `None` for one that computes
+    /// its own. Every step's tail is held to it.
+    hosted: Option<usize>,
 }
 
 /// Takes ownership of a constructed algorithm and returns the handle the host will address it by.
@@ -79,6 +85,7 @@ pub struct Instance {
 /// else this instance does.
 pub fn install(mut adapter: Box<dyn Adapter>, seed: u64) -> u64 {
     adapter.seed(seed);
+    let hosted = adapter.definition().host_indicators.then_some(0);
     let instance = Box::new(Instance {
         magic: MAGIC,
         adapter,
@@ -89,6 +96,7 @@ pub fn install(mut adapter: Box<dyn Adapter>, seed: u64) -> u64 {
         actions: Vec::new(),
         values: Vec::new(),
         reply_pending: false,
+        hosted,
     });
     Box::into_raw(instance) as u64
 }
@@ -316,6 +324,13 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
                 },
                 Err(status) => status.as_raw(),
             },
+            Method::Setup if instance.hosted.is_some() => match serde_json::from_slice::<SetupRequest>(payload) {
+                Ok(request) => match setup_hosted(instance, request) {
+                    Ok(()) => unsafe { write_out(&[], out, capacity, out_len) },
+                    Err(error) => unsafe { refuse(&error.to_string(), out, capacity, out_len) },
+                },
+                Err(_) => Status::InvalidInput.as_raw(),
+            },
             Method::Setup => match tickers(payload) {
                 Ok(tickers) => match instance.adapter.initialize(tickers) {
                     // The series names, in the order `Step` will report their values. The host
@@ -334,13 +349,24 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
                 Some(declaration) => unsafe { write_out(declaration.as_bytes(), out, capacity, out_len) },
                 None => unsafe { write_out(&[], out, capacity, out_len) },
             },
-            Method::StoreState => unsafe { write_json(instance.adapter.capture().as_ref(), out, capacity, out_len) },
+            // The algorithm's own state alone where the host holds the indicators: it keeps them, and it writes the envelope.
+            Method::StoreState => {
+                let state = match instance.hosted {
+                    Some(_) => instance.adapter.store_state(),
+                    None => instance.adapter.capture(),
+                };
+                unsafe { write_json(state.as_ref(), out, capacity, out_len) }
+            }
             Method::RestoreState => {
                 let state: Value = match serde_json::from_slice(payload) {
                     Ok(state) => state,
                     Err(_) => return Status::InvalidInput.as_raw(),
                 };
-                match instance.adapter.restore(&state) {
+                let restored = match instance.hosted {
+                    Some(_) => instance.adapter.restore_state(&state),
+                    None => instance.adapter.restore(&state),
+                };
+                match restored {
                     Ok(()) => unsafe { write_out(&[], out, capacity, out_len) },
                     Err(error) => unsafe { refuse(&error.to_string(), out, capacity, out_len) },
                 }
@@ -350,6 +376,19 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
             Method::ToolCompute | Method::ToolBegin | Method::ToolStep | Method::ToolRead => Status::UnknownMethod.as_raw(),
         }
     })
+}
+
+/// Prepares an instance whose indicators the host computes: the same slot an algorithm's own set would be built into takes one that
+/// waits for the host's values, so `setup` resolves its handles as it always does.
+fn setup_hosted(instance: &mut Instance, request: SetupRequest) -> Result<(), AlgorithmError> {
+    let count = request.series.len();
+    match instance.adapter.indicator_set_mut() {
+        Some(slot) => *slot = IndicatorSet::supplied(request.series),
+        None if count > 0 => return Err(IndicatorError::NoStorage.into()),
+        None => {}
+    }
+    instance.hosted = Some(count);
+    instance.adapter.setup(request.tickers)
 }
 
 fn tickers(payload: &[u8]) -> Result<Vec<Ticker>, Status> {
@@ -424,6 +463,11 @@ unsafe fn step(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: 
             Err(_) => return Status::InvalidInput.as_raw(),
         };
 
+        // Before anything is moved: a tail of another length is a host and a plugin that disagree about which value is which series.
+        if instance.hosted.is_some_and(|series| series != request.indicators.len()) {
+            return Status::InvalidInput.as_raw();
+        }
+
         instance.market.clear();
         for record in request.candles {
             match record.candle() {
@@ -453,12 +497,26 @@ unsafe fn step(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: 
         // `run` and not `step`: the provided body is what feeds this candle to the declared
         // indicators before the strategy sees anything, and it is the plugin's side of the wall that
         // owns it.
-        let actions = instance
-            .adapter
-            .run(&instance.holdings, &instance.orders, &instance.market, &instance.account);
+        // Where the host computes them it has fed the candle already, and what is left is to put its values in place.
+        let actions = if instance.hosted.is_some() {
+            if let Some(set) = instance.adapter.indicator_set_mut() {
+                set.supply(request.indicators);
+            }
+            instance
+                .adapter
+                .step(&instance.holdings, &instance.orders, &instance.market, &instance.account)
+        } else {
+            instance
+                .adapter
+                .run(&instance.holdings, &instance.orders, &instance.market, &instance.account)
+        };
         instance.actions.clear();
         instance.actions.extend(actions.iter().map(NtAction::from_action));
-        instance.values = instance.adapter.indicator_values();
+        // The host records the series, and does not need its own values back.
+        instance.values = match instance.hosted {
+            Some(_) => Vec::new(),
+            None => instance.adapter.indicator_values(),
+        };
         instance.reply_pending = true;
     }
 

@@ -50,6 +50,7 @@ impl Toy {
             parameter_schema: Some(json!({ "type": "object" })),
             indicators: None,
             slots: None,
+            host_indicators: false,
         }
     }
 

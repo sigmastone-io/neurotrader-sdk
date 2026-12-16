@@ -176,6 +176,17 @@ pub fn encode_request(
     Ok(at)
 }
 
+/// Appends the values of the series the host computes to a request that [`encode_request`] wrote, and returns the new length.
+///
+/// `written` is what `encode_request` returned. The values follow the liabilities, one `f64` per series in the order `Setup` listed
+/// them, `NaN` for one that is warming up. There is no count in the header: both sides know it since `Setup`, and the plugin holds the
+/// length of the tail to it. Sent only to an algorithm whose
+/// [`Definition::host_indicators`](crate::quant::algorithm::Definition::host_indicators) is set, so no other plugin meets the tail.
+pub fn append_indicators(written: usize, values: &[f64], out: &mut [u8]) -> Result<usize, AbiError> {
+    check(out, written + size_of_val(values))?;
+    Ok(write_all(out, written, values))
+}
+
 /// A `Step` request, borrowed out of the host's buffer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StepRequest<'a> {
@@ -186,6 +197,9 @@ pub struct StepRequest<'a> {
     /// The plugin's side reads that as a spot account.
     pub account: Option<&'a NtAccount>,
     pub liabilities: &'a [NtLiability],
+    /// What follows the liabilities: the values of the series the host computes, or nothing. Whoever reads them holds their number to
+    /// the series `Setup` listed, since no count travels with them.
+    pub indicators: &'a [f64],
 }
 
 /// Reads a request back, borrowing the arrays in place.
@@ -216,6 +230,7 @@ pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
             orders,
             account: None,
             liabilities: &[],
+            indicators: &[],
         });
     }
     let needed = header.encoded_len();
@@ -227,12 +242,21 @@ pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
     }
     let account = read_ref::<NtAccount>(input, &mut at);
     let liabilities = read_all::<NtLiability>(input, &mut at, header.liability_count as usize);
+    let tail = input.len() - needed;
+    if !tail.is_multiple_of(size_of::<f64>()) {
+        return Err(AbiError::LengthMismatch {
+            expected: needed + tail.next_multiple_of(size_of::<f64>()),
+            actual: input.len(),
+        });
+    }
+    let indicators = read_all::<f64>(input, &mut at, tail / size_of::<f64>());
     Ok(StepRequest {
         candles,
         holdings,
         orders,
         account: Some(account),
         liabilities,
+        indicators,
     })
 }
 

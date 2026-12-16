@@ -1,0 +1,46 @@
+{
+  "actions": [
+    {
+      "kind": 2,
+      "leverage": 1.0,
+      "limit_price": "NaN",
+      "oco_group": null,
+      "order_id": "10000000-0000-4000-8000-000000000014",
+      "order_type": 0,
+      "quantity": 0.0,
+      "side": 0,
+      "ticker": null,
+      "tif_expiry_us": 0,
+      "time_in_force": 0,
+      "trigger_price": "NaN"
+    },
+    {
+      "kind": 1,
+      "leverage": 3.0,
+      "limit_price": 98.25,
+      "oco_group": "10000000-0000-4000-8000-000000000016",
+      "order_id": null,
+      "order_type": 3,
+      "quantity": 2.0,
+      "side": 1,
+      "ticker": "10000000-0000-4000-8000-000000000001",
+      "tif_expiry_us": 1700086400000000,
+      "time_in_force": 3,
+      "trigger_price": 98.5
+    },
+    {
+      "kind": 3,
+      "leverage": 1.0,
+      "limit_price": "NaN",
+      "oco_group": null,
+      "order_id": "10000000-0000-4000-8000-000000000017",
+      "order_type": 0,
+      "quantity": 0.0,
+      "side": 0,
+      "ticker": null,
+      "tif_expiry_us": 0,
+      "time_in_force": 0,
+      "trigger_price": "NaN"
+    }
+  ]
+}
