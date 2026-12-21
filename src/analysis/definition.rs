@@ -124,7 +124,8 @@ pub enum Input {
     RiskFree,
     /// The series the algorithm declared as indicators.
     Signal,
-    /// Holdings per instrument per bar.
+    /// What the account held and owed of each asset on each bar. See
+    /// [`PositionSeries`](crate::analysis::PositionSeries).
     Positions,
     /// The candidates one was chosen from: how many there were, and the return series of each that
     /// finished. Only at [`Point::AcrossRuns`].

@@ -13,7 +13,7 @@ use crate::analysis::definition::Input;
 use crate::quant::{Interval, OHLC, Timestamp};
 use crate::trading::OrderSide;
 use crate::trading::order::OrderId;
-use neurotrader_market_data::TickerId;
+use neurotrader_market_data::{AssetId, TickerId};
 use std::borrow::Cow;
 
 /// One closed round trip: a lot from the fill that opened it to the fill that exhausted it.
@@ -107,6 +107,89 @@ impl<'a> PriceSeries<'a> {
     }
 }
 
+/// What the account held and owed of one asset on each bar of the run, as the broker valued it.
+///
+/// A position is of an asset and not of an instrument, because that is how the account is kept: one that buys through two instruments of the same
+/// base asset holds one balance of it. The asset the run is accounted in is cash and has no series, so a run that only ever held cash has none at
+/// all. There are two quantities and not one signed one, because a balance is never negative: what the account owes of an asset is a second
+/// number, and a short position is the asset owed.
+///
+/// The three series have one value for each bar of the run, at the moment the equity of that bar was taken, so the positions of a bar and its
+/// equity are of one account at one instant.
+#[derive(Clone, Debug)]
+pub struct PositionSeries<'a> {
+    pub asset: AssetId,
+    held: Cow<'a, [f64]>,
+    owed: Cow<'a, [f64]>,
+    rate: Cow<'a, [f64]>,
+}
+
+impl<'a> PositionSeries<'a> {
+    /// The series of `asset` over `held`, `owed` and `rate`, each borrowed or owned.
+    ///
+    /// Panics where the three are not of one length. That is a defect of whoever built them, as reading an undeclared input is, and a series
+    /// that ended early would otherwise be read as an account that sold.
+    pub fn new(asset: AssetId, held: impl Into<Cow<'a, [f64]>>, owed: impl Into<Cow<'a, [f64]>>, rate: impl Into<Cow<'a, [f64]>>) -> Self {
+        let (held, owed, rate) = (held.into(), owed.into(), rate.into());
+        assert!(
+            held.len() == owed.len() && held.len() == rate.len(),
+            "the series of a position are of {}, {} and {} bars",
+            held.len(),
+            owed.len(),
+            rate.len()
+        );
+        Self { asset, held, owed, rate }
+    }
+
+    /// The quantity held on each bar, free and frozen together. Never negative, and zero on a bar the account held none.
+    pub fn held(&self) -> &[f64] {
+        &self.held
+    }
+
+    /// The quantity owed on each bar, principal and the interest accrued on it. Never negative, and zero throughout on an account that cannot
+    /// borrow.
+    pub fn owed(&self) -> &[f64] {
+        &self.owed
+    }
+
+    /// What one unit of the asset was worth on each bar, in the run's primary quote asset, as the broker converted it.
+    ///
+    /// `NaN` on a bar where nothing of the asset was held or owed, and on one where the broker had no rate: it converts through an instrument
+    /// that relates the asset to the primary quote asset directly, and counts nothing for an asset that none does. Such a position is still a
+    /// position. A tool that needs its value says how many bars it could not value; it does not read the value as zero.
+    pub fn rate(&self) -> &[f64] {
+        &self.rate
+    }
+}
+
+/// Two series are the same where they are of one asset and agree on every bar. The rates are compared as the bits they are, so that a bar
+/// without a rate is equal to a bar without a rate, which `NaN` compared as a number never is.
+impl PartialEq for PositionSeries<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.asset == other.asset
+            && self.held == other.held
+            && self.owed == other.owed
+            && self.rate.len() == other.rate.len()
+            && self
+                .rate
+                .iter()
+                .zip(other.rate.iter())
+                .all(|(own, theirs)| own.to_bits() == theirs.to_bits())
+    }
+}
+
+/// One asset of the account on one bar: a [`PositionSeries`] at one position.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Position {
+    pub asset: AssetId,
+    /// The quantity held, free and frozen together.
+    pub held: f64,
+    /// The quantity owed, principal and interest.
+    pub owed: f64,
+    /// What one unit was worth in the run's primary quote asset, or `None` where the broker had no rate.
+    pub rate: Option<f64>,
+}
+
 /// The declared inputs of one run, for a tool at [`Point::AfterRun`](crate::analysis::Point::AfterRun).
 ///
 /// Each input is a borrowed slice, because the host computes it once and lends the same memory to
@@ -132,6 +215,7 @@ pub struct Inputs<'a> {
     pub(crate) trades: Option<&'a [Trade]>,
     pub(crate) fills: Option<&'a [Execution]>,
     pub(crate) prices: Option<&'a [PriceSeries<'a>]>,
+    pub(crate) positions: Option<&'a [PositionSeries<'a>]>,
 }
 
 impl<'a> Inputs<'a> {
@@ -191,6 +275,11 @@ impl<'a> Inputs<'a> {
 
     pub fn with_prices(mut self, prices: &'a [PriceSeries<'a>]) -> Self {
         self.prices = Some(prices);
+        self
+    }
+
+    pub fn with_positions(mut self, positions: &'a [PositionSeries<'a>]) -> Self {
+        self.positions = Some(positions);
         self
     }
 
@@ -254,6 +343,12 @@ impl<'a> Inputs<'a> {
     pub fn prices(&self) -> &'a [PriceSeries<'a>] {
         self.prices.unwrap_or_else(|| undeclared(Input::Prices.as_str()))
     }
+
+    /// What the account held and owed on each bar: one series for each asset it ever held or owed, other than the primary quote asset, in the
+    /// order in which they first appear. Empty for a run that never left cash.
+    pub fn positions(&self) -> &'a [PositionSeries<'a>] {
+        self.positions.unwrap_or_else(|| undeclared(Input::Positions.as_str()))
+    }
 }
 
 /// One bar of the run, for a tool at [`Point::PerBar`](crate::analysis::Point::PerBar).
@@ -276,6 +371,7 @@ pub struct Bar<'a> {
     pub(crate) trades: Option<&'a [Trade]>,
     pub(crate) fills: Option<&'a [Execution]>,
     pub(crate) prices: Option<&'a [PriceSeries<'a>]>,
+    pub(crate) positions: Option<&'a [Position]>,
 }
 
 impl<'a> Bar<'a> {
@@ -293,6 +389,7 @@ impl<'a> Bar<'a> {
             trades: None,
             fills: None,
             prices: None,
+            positions: None,
         }
     }
 
@@ -342,6 +439,12 @@ impl<'a> Bar<'a> {
     /// Supplies the candles that closed on this bar.
     pub fn with_prices(mut self, prices: &'a [PriceSeries<'a>]) -> Self {
         self.prices = Some(prices);
+        self
+    }
+
+    /// Supplies what the account held and owed on this bar.
+    pub fn with_positions(mut self, positions: &'a [Position]) -> Self {
+        self.positions = Some(positions);
         self
     }
 
@@ -396,6 +499,12 @@ impl<'a> Bar<'a> {
     /// A series of a longer interval has none on most bars.
     pub fn prices(&self) -> &'a [PriceSeries<'a>] {
         self.prices.unwrap_or_else(|| undeclared(Input::Prices.as_str()))
+    }
+
+    /// What the account held and owed on this bar: the assets of which it held or owed anything, other than the primary quote asset, in a
+    /// fixed order. Empty on a bar that was all cash, so an asset comes and goes from one bar to the next.
+    pub fn positions(&self) -> &'a [Position] {
+        self.positions.unwrap_or_else(|| undeclared(Input::Positions.as_str()))
     }
 }
 

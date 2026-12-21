@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::ToolDefinition;
+use crate::analysis::{Input, ToolDefinition};
 use crate::quant::algorithm::Definition;
 
 /// Everything `nt_manifest` reports: the versions the library was built against, and every algorithm
@@ -65,6 +65,21 @@ pub struct Manifest {
     /// tool methods of [`abi::tool`](crate::abi::tool).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolDefinition>,
+
+    /// The inputs this build of the SDK hands to a tool, by the names a declaration spells them with.
+    ///
+    /// The input vocabulary is wider than what crosses the waist, and what crosses it has grown
+    /// without a new waist: an input is one more named array, and one more run of words behind a
+    /// bar. A library built before an input crossed cannot decode it, and a tool in it that declares
+    /// the input would be handed nothing, or would misread a bar. Nothing else the library says
+    /// tells such a build from a later one, so it says here what it decodes, and a host refuses a
+    /// tool that declares more ([`hands`](Self::hands)).
+    ///
+    /// Names and not [`Input`]s, so that a host reads the manifest of a later build that hands over
+    /// an input the host has no name for. Left out of a manifest that has no tools, as
+    /// [`tools`](Self::tools) is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_inputs: Vec<String>,
 }
 
 impl Manifest {
@@ -77,12 +92,32 @@ impl Manifest {
             sdk_version: env!("CARGO_PKG_VERSION").to_owned(),
             algorithms,
             tools: Vec::new(),
+            tool_inputs: Vec::new(),
         }
     }
 
-    /// The same manifest, publishing these tools as well.
+    /// The same manifest, publishing these tools as well, and saying which inputs this build hands
+    /// to them.
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.tool_inputs = if tools.is_empty() {
+            Vec::new()
+        } else {
+            super::tool::HANDED.iter().map(|input| input.as_str().to_owned()).collect()
+        };
         self.tools = tools;
         self
+    }
+
+    /// Whether the build this manifest is of hands `input` to a tool.
+    ///
+    /// A manifest written before [`tool_inputs`](Self::tool_inputs) existed has no list, and is of
+    /// a build that handed over what crossed the waist until then
+    /// ([`HANDED_BEFORE_THE_LIST`](super::tool::HANDED_BEFORE_THE_LIST)).
+    pub fn hands(&self, input: Input) -> bool {
+        if self.tool_inputs.is_empty() {
+            super::tool::HANDED_BEFORE_THE_LIST.contains(&input)
+        } else {
+            self.tool_inputs.iter().any(|name| name == input.as_str())
+        }
     }
 }

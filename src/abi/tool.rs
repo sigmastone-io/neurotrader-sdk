@@ -45,18 +45,50 @@ use crate::abi::plugin::{refuse, write_out};
 use crate::abi::record::AbiError;
 use crate::abi::status::Status;
 use crate::analysis::{
-    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Execution, Inputs, IntervalEstimate, Outputs, PerBar, PriceSeries,
-    RunFacts, Table, Trade, Value,
+    AcrossRuns, AfterRun, Bar, Candidates, Column, Context, Distribution, Execution, Input, Inputs, IntervalEstimate, Outputs, PerBar, Position,
+    PositionSeries, PriceSeries, RunFacts, Table, Trade, Value,
 };
 use crate::quant::{Interval, OHLC, Timestamp};
 use crate::trading::OrderSide;
 use crate::trading::order::OrderId;
-use neurotrader_market_data::TickerId;
+use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 /// Stamped at the head of every [`ToolInstance`]. It differs from the word an algorithm instance
 /// carries, which is how one `nt_instance_call` tells the two apart.
 pub(crate) const MAGIC: u64 = 0x4e54_5f54_4f4f_4c01;
+
+/// The inputs this build encodes for a tool and decodes for it: each a name in [`encode_compute`] and its decoder, and, for those a bar carries,
+/// a flag in [`BarBatch`]. A library says so in its manifest ([`Manifest::tool_inputs`](crate::abi::Manifest::tool_inputs)). `signal` is in the
+/// vocabulary and not here: no host hands it over yet.
+pub const HANDED: &[Input] = &[
+    Input::Equity,
+    Input::Returns,
+    Input::LogReturns,
+    Input::Drawdown,
+    Input::Trades,
+    Input::Fills,
+    Input::Prices,
+    Input::Benchmark,
+    Input::RiskFree,
+    Input::Positions,
+    Input::Candidates,
+];
+
+/// What a build handed over before a library's manifest said so: everything of [`HANDED`] but `positions`, the first input to cross after the
+/// manifest began to list them. This list is closed. An input added from here on is told from the manifest.
+pub const HANDED_BEFORE_THE_LIST: &[Input] = &[
+    Input::Equity,
+    Input::Returns,
+    Input::LogReturns,
+    Input::Drawdown,
+    Input::Trades,
+    Input::Fills,
+    Input::Prices,
+    Input::Benchmark,
+    Input::RiskFree,
+    Input::Candidates,
+];
 
 const WORD: usize = 8;
 
@@ -71,6 +103,14 @@ const CANDLE_WORDS: usize = 11;
 
 /// The words a price series begins with: the instrument in two, the interval, the number of candles.
 const SERIES_WORDS: usize = 4;
+
+/// The words a position series begins with: the asset in two, then the number of bars. Three runs of that many numbers follow: the
+/// quantities held, the quantities owed, the rates.
+const HOLDING_WORDS: usize = 3;
+
+/// The words of one position of a bar: the asset in two, the quantity held, the quantity owed, the rate. A rate that is absent crosses as
+/// `NaN`, which no rate is.
+const POSITION_WORDS: usize = 5;
 
 /// The words of one bar before its round trips and its executions.
 const BAR_WORDS: usize = 10;
@@ -105,6 +145,8 @@ const BAR_TRADES: u64 = 1 << 10;
 const BAR_FILLS: u64 = 1 << 11;
 /// After those come a word with the number of price series, then the series, under the same rule.
 const BAR_PRICES: u64 = 1 << 12;
+/// After those come a word with the number of positions, then the positions, under the same rule.
+const BAR_POSITIONS: u64 = 1 << 13;
 
 // ---------------------------------------------------------------------------------------------
 // The frame.
@@ -167,6 +209,19 @@ impl Writer {
         let before = self.words.len();
         for series in prices {
             push_series(&mut self.words, series);
+        }
+        self.arrays.push(self.words.len() - before);
+    }
+
+    fn positions(&mut self, positions: &[PositionSeries<'_>]) {
+        let before = self.words.len();
+        for series in positions {
+            self.words.reserve(HOLDING_WORDS + 3 * series.held().len());
+            self.words.extend(id_words(&series.asset));
+            self.words.push(series.held().len() as u64);
+            for values in [series.held(), series.owed(), series.rate()] {
+                self.words.extend(values.iter().map(|value| value.to_bits()));
+            }
         }
         self.arrays.push(self.words.len() - before);
     }
@@ -403,7 +458,72 @@ impl Prices {
     }
 }
 
-/// Why a price series could not be read.
+/// The position series of one call, decoded. The numbers of all of them are in one vector, three runs for each series.
+#[derive(Default)]
+struct Holdings {
+    values: Vec<f64>,
+    /// The asset and the number of bars of each series.
+    heads: Vec<(AssetId, usize)>,
+}
+
+impl Holdings {
+    fn clear(&mut self) {
+        self.values.clear();
+        self.heads.clear();
+    }
+
+    /// Reads one series from the front of `words` and answers what follows it, or the number of words that are missing.
+    fn take<'a>(&mut self, words: &'a [u64]) -> Result<&'a [u64], Cut> {
+        let Some((head, rest)) = words.split_at_checked(HOLDING_WORDS) else {
+            return Err(Cut::Short(HOLDING_WORDS - words.len()));
+        };
+        let bars = head[2] as usize;
+        let length = bars.saturating_mul(3);
+        let Some((values, rest)) = rest.split_at_checked(length) else {
+            return Err(Cut::Short(length - rest.len()));
+        };
+        self.values.extend(values.iter().map(|word| f64::from_bits(*word)));
+        self.heads.push((AssetId::from(read_id(&head[..2])), bars));
+        Ok(rest)
+    }
+
+    fn series(&self) -> Vec<PositionSeries<'_>> {
+        let mut from = 0;
+        self.heads
+            .iter()
+            .map(|&(asset, bars)| {
+                let (held, rest) = self.values[from..from + 3 * bars].split_at(bars);
+                let (owed, rate) = rest.split_at(bars);
+                from += 3 * bars;
+                PositionSeries::new(asset, held, owed, rate)
+            })
+            .collect()
+    }
+}
+
+fn push_position(words: &mut Vec<u64>, position: &Position) {
+    words.extend(id_words(&position.asset));
+    words.extend([
+        position.held.to_bits(),
+        position.owed.to_bits(),
+        position.rate.unwrap_or(f64::NAN).to_bits(),
+    ]);
+}
+
+fn read_positions(words: &[u64], into: &mut Vec<Position>) {
+    into.clear();
+    into.extend(words.as_chunks::<POSITION_WORDS>().0.iter().map(|words| {
+        let rate = f64::from_bits(words[4]);
+        Position {
+            asset: AssetId::from(read_id(&words[..2])),
+            held: f64::from_bits(words[2]),
+            owed: f64::from_bits(words[3]),
+            rate: (!rate.is_nan()).then_some(rate),
+        }
+    }));
+}
+
+/// Why a price series or a position series could not be read.
 enum Cut {
     /// The payload ends this many words before the series does.
     Short(usize),
@@ -545,6 +665,7 @@ const RISK_FREE: &str = "risk_free";
 const TRADES: &str = "trades";
 const FILLS: &str = "fills";
 const PRICES: &str = "prices";
+const POSITIONS: &str = "positions";
 
 /// The payload of [`Method::ToolCompute`] for a tool at the point `after_run`. The host's half.
 pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Frame, AbiError> {
@@ -580,6 +701,10 @@ pub fn encode_compute(inputs: &Inputs<'_>, context: &Context<'_>) -> Result<Fram
     if let Some(prices) = inputs.prices {
         names.push(PRICES.to_owned());
         writer.prices(prices);
+    }
+    if let Some(positions) = inputs.positions {
+        names.push(POSITIONS.to_owned());
+        writer.positions(positions);
     }
     writer.finish(Request {
         context: ContextBody::of(context),
@@ -675,6 +800,9 @@ impl BarBatch {
         if bar.prices.is_some() {
             flags |= BAR_PRICES;
         }
+        if bar.positions.is_some() {
+            flags |= BAR_POSITIONS;
+        }
         let trades = bar.trades.unwrap_or(&[]);
 
         self.words.push(bar.index as u64);
@@ -700,6 +828,12 @@ impl BarBatch {
             self.words.push(prices.len() as u64);
             for series in prices {
                 push_series(&mut self.words, series);
+            }
+        }
+        if let Some(positions) = bar.positions {
+            self.words.push(positions.len() as u64);
+            for position in positions {
+                push_position(&mut self.words, position);
             }
         }
         self.bars += 1;
@@ -768,6 +902,18 @@ fn each_bar(payload: &[u8], rows: &mut Rows, mut step: impl FnMut(&Bar<'_>)) -> 
             }
         }
         let prices = rows.prices.series();
+        if flags & BAR_POSITIONS != 0 {
+            let Some((&count, tail)) = rest.split_first() else {
+                return Err(short(rest, 1));
+            };
+            let position_words = (count as usize).saturating_mul(POSITION_WORDS);
+            if tail.len() < position_words {
+                return Err(short(tail, position_words));
+            }
+            let (raw_positions, tail) = tail.split_at(position_words);
+            rest = tail;
+            read_positions(raw_positions, &mut rows.positions);
+        }
 
         let closed = |present: u64, word: u64| (flags & present != 0).then(|| f64::from_bits(word));
         let mut bar = Bar::new(head[0] as usize, time(head[1])?);
@@ -799,6 +945,9 @@ fn each_bar(payload: &[u8], rows: &mut Rows, mut step: impl FnMut(&Bar<'_>)) -> 
         }
         if flags & BAR_PRICES != 0 {
             bar = bar.with_prices(&prices);
+        }
+        if flags & BAR_POSITIONS != 0 {
+            bar = bar.with_positions(&rows.positions);
         }
         step(&bar);
     }
@@ -1014,6 +1163,9 @@ struct Rows {
     trades: Vec<Trade>,
     fills: Vec<Execution>,
     prices: Prices,
+    /// The position series of a call, and the positions of a bar.
+    holdings: Holdings,
+    positions: Vec<Position>,
 }
 
 /// One live tool instance, and what its calls reuse.
@@ -1126,6 +1278,7 @@ fn after_run(
 
     let mut series: [Option<&[f64]>; 6] = [None; 6];
     let (mut has_stamps, mut has_period_ends, mut has_trades, mut has_fills, mut has_prices) = (false, false, false, false, false);
+    let mut has_positions = false;
     for (name, array) in request.inputs.iter().zip(arrays) {
         match name.as_str() {
             TIMESTAMPS => {
@@ -1157,6 +1310,14 @@ fn after_run(
                     rest = rows.prices.take(rest).map_err(|cut| Failure::Input(cut.within(payload.len())))?;
                 }
                 has_prices = true;
+            }
+            POSITIONS => {
+                rows.holdings.clear();
+                let mut rest = array;
+                while !rest.is_empty() {
+                    rest = rows.holdings.take(rest).map_err(|cut| Failure::Input(cut.within(payload.len())))?;
+                }
+                has_positions = true;
             }
             // An input a later host hands over and this build has no name for.
             _ => {}
@@ -1197,6 +1358,10 @@ fn after_run(
     let prices = if has_prices { rows.prices.series() } else { Vec::new() };
     if has_prices {
         inputs = inputs.with_prices(&prices);
+    }
+    let positions = if has_positions { rows.holdings.series() } else { Vec::new() };
+    if has_positions {
+        inputs = inputs.with_positions(&positions);
     }
 
     tool.compute(&inputs, &request.context.context()).map(Some).map_err(Failure::Refused)

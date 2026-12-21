@@ -17,8 +17,8 @@ use neurotrader_sdk::abi::tool::{self, BarBatch};
 use neurotrader_sdk::abi::{Manifest, Method, Status};
 use neurotrader_sdk::analysis::{
     AcrossRuns, AfterRun, Bar, Candidates, Column, ColumnDeclaration, ColumnType, Context, Distribution, Execution, Group, Input, Inputs,
-    IntervalEstimate, OutputDeclaration, OutputType, Outputs, PerBar, Point, PriceSeries, Refusal, RunFacts, Table, ToolDefinition, ToolId, Trade,
-    Unit, Value,
+    IntervalEstimate, OutputDeclaration, OutputType, Outputs, PerBar, Point, Position, PositionSeries, PriceSeries, Refusal, RunFacts, Table,
+    ToolDefinition, ToolId, Trade, Unit, Value,
 };
 use neurotrader_sdk::quant::{Interval, OHLC, Timestamp};
 use neurotrader_sdk::trading::OrderSide;
@@ -31,6 +31,8 @@ const LEDGER_ID: u128 = 0x5104;
 const TALLY_ID: u128 = 0x5105;
 const QUOTES_ID: u128 = 0x5106;
 const TAPE_ID: u128 = 0x5107;
+const BOOK_ID: u128 = 0x5108;
+const WATCH_ID: u128 = 0x5109;
 
 fn output(name: &str, kind: OutputType) -> OutputDeclaration {
     OutputDeclaration {
@@ -403,9 +405,72 @@ impl AcrossRuns for Spread {
     }
 }
 
+/// A tool at the point `after_run` that writes out the position series it was handed.
+struct Book;
+
+impl Book {
+    fn definition() -> ToolDefinition {
+        definition(BOOK_ID, "Book", Point::AfterRun, vec![Input::Positions], vec![text_table("lines")])
+    }
+
+    fn new() -> Self {
+        Book
+    }
+}
+
+impl AfterRun for Book {
+    fn compute(&self, inputs: &Inputs<'_>, _context: &Context<'_>) -> Result<Outputs, Refusal> {
+        let lines = inputs.positions().iter().map(|series| format!("{series:?}")).collect();
+        let mut outputs = Outputs::new();
+        outputs.table("lines", Table::new().text("series", lines));
+        Ok(outputs)
+    }
+}
+
+/// A tool at the point `per_bar` that writes out the price series and the positions of each bar,
+/// which follow one another in the frame.
+#[derive(Default)]
+struct Watch {
+    lines: Vec<String>,
+}
+
+impl Watch {
+    fn definition() -> ToolDefinition {
+        definition(
+            WATCH_ID,
+            "Watch",
+            Point::PerBar,
+            vec![Input::Prices, Input::Positions],
+            vec![text_table("lines")],
+        )
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl PerBar for Watch {
+    fn begin(&mut self, _context: &Context<'_>) -> Result<(), Refusal> {
+        self.lines.clear();
+        Ok(())
+    }
+
+    fn step(&mut self, bar: &Bar<'_>) {
+        self.lines.push(format!("{} {}", bar.index(), bar.prices().len()));
+        self.lines.extend(bar.positions().iter().map(|position| format!("{position:?}")));
+    }
+
+    fn read(&self) -> Outputs {
+        let mut outputs = Outputs::new();
+        outputs.table("lines", Table::new().text("series", self.lines.clone()));
+        outputs
+    }
+}
+
 neurotrader_sdk::export_plugin! {
-    after_run: [Summary, Ledger, Quotes],
-    per_bar: [Running, Tally, Tape],
+    after_run: [Summary, Ledger, Quotes, Book],
+    per_bar: [Running, Tally, Tape, Watch],
     across_runs: [Spread],
 }
 
@@ -501,8 +566,32 @@ fn the_manifest_lists_the_tools_and_no_algorithm() {
 
     assert!(manifest.algorithms.is_empty());
     let names: Vec<&str> = manifest.tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["Summary", "Ledger", "Quotes", "Running", "Tally", "Tape", "Spread"]);
-    assert_eq!(manifest.tools[3].point, Point::PerBar);
+    assert_eq!(
+        names,
+        ["Summary", "Ledger", "Quotes", "Book", "Running", "Tally", "Tape", "Watch", "Spread"]
+    );
+    assert_eq!(manifest.tools[4].point, Point::PerBar);
+
+    // The library says which inputs its build hands to a tool, and `positions` is one of them.
+    let handed: Vec<&str> = tool::HANDED.iter().map(|input| input.as_str()).collect();
+    assert_eq!(manifest.tool_inputs, handed);
+    assert!(manifest.hands(Input::Positions) && manifest.hands(Input::Prices));
+    assert!(!manifest.hands(Input::Signal), "no host hands the signal over yet");
+
+    // A manifest from before the list is of a build that handed over everything until then, and
+    // a manifest with no tool has no list.
+    let mut json: Json = serde_json::from_slice(&buffer[..len]).unwrap();
+    json.as_object_mut().unwrap().remove("tool_inputs");
+    let earlier: Manifest = serde_json::from_value(json).unwrap();
+    assert!(earlier.hands(Input::Prices) && earlier.hands(Input::Candidates));
+    assert!(!earlier.hands(Input::Positions) && !earlier.hands(Input::Signal));
+    let bare = serde_json::to_value(Manifest::new("bare", Vec::new())).unwrap();
+    assert!(bare.get("tool_inputs").is_none() && bare.get("tools").is_none());
+    // A later build may hand over an input this one has no name for, and is read all the same.
+    let mut later = serde_json::to_value(&manifest).unwrap();
+    later["tool_inputs"].as_array_mut().unwrap().push(json!("order_book"));
+    let later: Manifest = serde_json::from_value(later).unwrap();
+    assert!(later.hands(Input::Positions));
 }
 
 #[test]
@@ -718,6 +807,102 @@ fn the_candles_of_a_bar_follow_its_executions() {
     assert_eq!(lines(&outputs_of(handle, Method::ToolRead, &[])), expected);
 
     // A batch cut inside the candles of its last bar is refused rather than read short.
+    let cut = &batch.as_bytes()[..batch.as_bytes().len() - 8];
+    assert_eq!(call(handle, Method::ToolStep, cut).0, Status::InvalidInput.as_raw());
+    unsafe { nt_instance_free(handle) };
+}
+
+fn asset(seed: u128) -> AssetId {
+    AssetId::from(Uuid::from_u128(0x0a55_e700_0000_0000_0000_0000_0000_0000 + seed))
+}
+
+#[test]
+fn the_position_series_cross_with_what_is_held_what_is_owed_and_a_rate_that_may_be_absent() {
+    let handle = instance(BOOK_ID);
+    let timestamps = stamps(3);
+    let (parameters, run) = (Json::Null, facts(3));
+    let compute = |positions: &[PositionSeries<'_>]| {
+        let inputs = Inputs::new(&timestamps).with_positions(positions);
+        let request = tool::encode_compute(&inputs, &context(&parameters, &run)).unwrap();
+        lines(&outputs_of(handle, Method::ToolCompute, request.as_bytes()))
+    };
+
+    let held = [0.5, 0.5, 0.0];
+    let positions = [
+        // Held on two bars and sold on the third, where it has no rate any more.
+        PositionSeries::new(asset(1), &held[..], vec![0.0; 3], vec![100.0, 110.0, f64::NAN]),
+        // Owed and never held, an asset the broker had no rate for on any bar.
+        PositionSeries::new(asset(2), vec![0.0; 3], vec![2.0, 2.0, 2.5], vec![f64::NAN; 3]),
+    ];
+    let written: Vec<String> = positions.iter().map(|series| format!("{series:?}")).collect();
+    assert!(written[0].contains("NaN") && written[1].contains("2.5"));
+    assert_eq!(compute(&positions), written);
+    // A run that never left cash has no series, and nothing of the last call is left.
+    assert_eq!(compute(&[]), Vec::<String>::new());
+    unsafe { nt_instance_free(handle) };
+}
+
+#[test]
+fn two_position_series_are_equal_where_they_agree_on_every_bar_and_an_absent_rate_is_an_absent_rate() {
+    let series = |held: f64, rate: f64| PositionSeries::new(asset(1), vec![held, 0.0], vec![0.0, 0.0], vec![rate, f64::NAN]);
+    assert_eq!(series(0.5, 100.0), series(0.5, 100.0));
+    assert_eq!(series(0.5, f64::NAN), series(0.5, f64::NAN));
+    assert_ne!(series(0.5, 100.0), series(0.5, 101.0));
+    assert_ne!(series(0.5, 100.0), series(0.25, 100.0));
+    assert_ne!(series(0.5, 100.0), series(0.5, f64::NAN));
+    let other = PositionSeries::new(asset(2), vec![0.5, 0.0], vec![0.0, 0.0], vec![100.0, f64::NAN]);
+    assert_ne!(series(0.5, 100.0), other);
+}
+
+#[test]
+#[should_panic(expected = "the series of a position are of 2, 2 and 1 bars")]
+fn the_series_of_a_position_are_of_one_length() {
+    let _ = PositionSeries::new(asset(1), vec![0.5, 0.5], vec![0.0, 0.0], vec![100.0]);
+}
+
+#[test]
+fn the_positions_of_a_bar_follow_its_candles() {
+    let handle = instance(WATCH_ID);
+    let (parameters, run) = (Json::Null, facts(3));
+    let begin = tool::encode_begin(&context(&parameters, &run)).unwrap();
+    assert_eq!(call(handle, Method::ToolBegin, begin.as_bytes()).0, Status::Ok.as_raw());
+
+    let timestamps = stamps(3);
+    let daily = [candle(0, 10.0), candle(1, 20.0), candle(2, 30.0)];
+    let on = |bar: usize| [PriceSeries::new(instrument(1), Interval::OneDay, &daily[bar..bar + 1])];
+    let (first, second, third) = (on(0), on(1), on(2));
+    let held = [
+        Position {
+            asset: asset(1),
+            held: 0.5,
+            owed: 0.0,
+            rate: Some(100.0),
+        },
+        Position {
+            asset: asset(2),
+            held: 0.0,
+            owed: 2.0,
+            rate: None,
+        },
+    ];
+    let mut batch = BarBatch::new();
+    // All cash, then two positions, then one of them: an asset comes and goes.
+    batch.push(&Bar::new(0, timestamps[0]).with_prices(&first).with_positions(&[]));
+    batch.push(&Bar::new(1, timestamps[1]).with_prices(&second).with_positions(&held));
+    batch.push(&Bar::new(2, timestamps[2]).with_prices(&third).with_positions(&held[1..]));
+    assert_eq!(call(handle, Method::ToolStep, batch.as_bytes()).0, Status::Ok.as_raw());
+
+    let expected = vec![
+        "0 1".to_owned(),
+        "1 1".to_owned(),
+        format!("{:?}", held[0]),
+        format!("{:?}", held[1]),
+        "2 1".to_owned(),
+        format!("{:?}", held[1]),
+    ];
+    assert_eq!(lines(&outputs_of(handle, Method::ToolRead, &[])), expected);
+
+    // A batch cut inside the positions of its last bar is refused rather than read short.
     let cut = &batch.as_bytes()[..batch.as_bytes().len() - 8];
     assert_eq!(call(handle, Method::ToolStep, cut).0, Status::InvalidInput.as_raw());
     unsafe { nt_instance_free(handle) };
