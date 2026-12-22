@@ -7,8 +7,9 @@
 //! it says. A test in another language reads the bytes and compares them with the values, or the other way
 //! round, and so holds its own layouts to these without building any Rust.
 //!
-//! Two spellings in the JSON: a number JSON has no word for is the string `"NaN"` or `"Infinity"`, and an
-//! id is its UUID, with `null` for the all-zero id that means there is none.
+//! Three spellings in the JSON. An amount is its decimal text with the places the record carries, so `"98.50"` and not `98.5`, and
+//! `null` where the record carries none. A number JSON has no word for is the string `"NaN"` or `"Infinity"`. An id is its UUID, with
+//! `null` for the all-zero id that means there is none.
 //!
 //! This test holds the files to the code. After a deliberate change to a record, write them again:
 //!
@@ -22,7 +23,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use neurotrader_sdk::abi::record::tag;
-use neurotrader_sdk::abi::{NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView, frame};
+use neurotrader_sdk::abi::{NtAccount, NtAction, NtCandle, NtDecimal, NtFill, NtHolding, NtLiability, NtOrderView, frame};
+use neurotrader_sdk::decimal::Decimal;
 
 fn number(value: f64) -> Value {
     if value.is_nan() {
@@ -31,6 +33,18 @@ fn number(value: f64) -> Value {
         json!(if value > 0.0 { "Infinity" } else { "-Infinity" })
     } else {
         json!(value)
+    }
+}
+
+/// The record of an amount written as text, with its places.
+fn amount(text: &str) -> NtDecimal {
+    NtDecimal::new(text.parse::<Decimal>().expect("an amount written in this test"))
+}
+
+fn text(record: &NtDecimal) -> Value {
+    match record.get("amount").expect("an amount this build wrote") {
+        Some(value) => json!(value.to_string()),
+        None => Value::Null,
     }
 }
 
@@ -49,10 +63,14 @@ fn candle() -> NtCandle {
         ticker: raw(1),
         open_time_us: 1_700_000_000_000_000,
         close_time_us: 1_700_000_059_999_999,
-        open: 100.5,
-        high: 101.25,
-        low: 99.75,
-        close: 100.75,
+        open: amount("100.50"),
+        high: amount("101.25"),
+        low: amount("99.75"),
+        close: amount("100.75"),
+        open_f64: 100.5,
+        high_f64: 101.25,
+        low_f64: 99.75,
+        close_f64: 100.75,
         volume: 12.5,
         quote_asset_volume: 1_259.375,
         taker_buy_base_asset_volume: 6.25,
@@ -67,10 +85,14 @@ fn candle_json(record: &NtCandle) -> Value {
         "ticker": id(record.ticker),
         "open_time_us": record.open_time_us,
         "close_time_us": record.close_time_us,
-        "open": number(record.open),
-        "high": number(record.high),
-        "low": number(record.low),
-        "close": number(record.close),
+        "open": text(&record.open),
+        "high": text(&record.high),
+        "low": text(&record.low),
+        "close": text(&record.close),
+        "open_f64": number(record.open_f64),
+        "high_f64": number(record.high_f64),
+        "low_f64": number(record.low_f64),
+        "close_f64": number(record.close_f64),
         "volume": number(record.volume),
         "quote_asset_volume": number(record.quote_asset_volume),
         "taker_buy_base_asset_volume": number(record.taker_buy_base_asset_volume),
@@ -80,7 +102,7 @@ fn candle_json(record: &NtCandle) -> Value {
 }
 
 fn holding_json(record: &NtHolding) -> Value {
-    json!({ "asset": id(record.asset), "free": number(record.free), "frozen": number(record.frozen) })
+    json!({ "asset": id(record.asset), "free": text(&record.free), "frozen": text(&record.frozen) })
 }
 
 fn order() -> NtOrderView {
@@ -89,12 +111,12 @@ fn order() -> NtOrderView {
         parent: raw(21),
         oco_group: raw(22),
         ticker: raw(1),
-        quantity: 2.0,
-        trigger_price: 98.5,
-        limit_price: 98.25,
-        filled_quantity: 0.5,
-        filled_notional: 49.125,
-        fees: 0.0625,
+        quantity: amount("2.000"),
+        trigger_price: amount("98.50"),
+        limit_price: amount("98.25"),
+        filled_quantity: amount("0.500"),
+        filled_notional: amount("49.12500"),
+        fees: amount("0.0625"),
         created_us: 1_700_000_000_000_001,
         updated_us: 1_700_000_000_000_002,
         tif_expiry_us: 1_700_086_400_000_000,
@@ -104,7 +126,7 @@ fn order() -> NtOrderView {
         time_in_force: tag::TIF_GTD,
         _pad: [0; 4],
         leverage: 3.0,
-        reserved: [0; 1],
+        reserved: [0; 2],
     }
 }
 
@@ -114,12 +136,12 @@ fn order_json(record: &NtOrderView) -> Value {
         "parent": id(record.parent),
         "oco_group": id(record.oco_group),
         "ticker": id(record.ticker),
-        "quantity": number(record.quantity),
-        "trigger_price": number(record.trigger_price),
-        "limit_price": number(record.limit_price),
-        "filled_quantity": number(record.filled_quantity),
-        "filled_notional": number(record.filled_notional),
-        "fees": number(record.fees),
+        "quantity": text(&record.quantity),
+        "trigger_price": text(&record.trigger_price),
+        "limit_price": text(&record.limit_price),
+        "filled_quantity": text(&record.filled_quantity),
+        "filled_notional": text(&record.filled_notional),
+        "fees": text(&record.fees),
         "created_us": record.created_us,
         "updated_us": record.updated_us,
         "tif_expiry_us": record.tif_expiry_us,
@@ -133,9 +155,9 @@ fn order_json(record: &NtOrderView) -> Value {
 
 fn account_json(record: &NtAccount) -> Value {
     json!({
-        "assets": number(record.assets),
-        "liabilities": number(record.liabilities),
-        "equity": number(record.equity),
+        "assets": text(&record.assets),
+        "liabilities": text(&record.liabilities),
+        "equity": text(&record.equity),
         "margin_level": number(record.margin_level),
         "margin_call_level": number(record.margin_call_level),
         "normal_level": number(record.normal_level),
@@ -145,8 +167,8 @@ fn account_json(record: &NtAccount) -> Value {
         "margin_account": record.margin_account,
         "liquidated": record.liquidated,
         "has_settlement": record.has_settlement,
-        "settled_cash": number(record.settled_cash),
-        "unsettled_cash": number(record.unsettled_cash),
+        "settled_cash": text(&record.settled_cash),
+        "unsettled_cash": text(&record.unsettled_cash),
     })
 }
 
@@ -170,9 +192,9 @@ fn request(
         "candles": decoded.candles.iter().map(candle_json).collect::<Vec<_>>(),
         "holdings": decoded.holdings.iter().map(holding_json).collect::<Vec<_>>(),
         "orders": decoded.orders.iter().map(order_json).collect::<Vec<_>>(),
-        "account": decoded.account.map(account_json),
+        "account": account_json(decoded.account),
         "liabilities": decoded.liabilities.iter().map(|record| json!({
-            "asset": id(record.asset), "borrowed": number(record.borrowed), "interest": number(record.interest),
+            "asset": id(record.asset), "borrowed": text(&record.borrowed), "interest": text(&record.interest),
         })).collect::<Vec<_>>(),
         "indicators": decoded.indicators.iter().copied().map(number).collect::<Vec<_>>(),
     });
@@ -187,9 +209,11 @@ fn margin_account() -> NtAccount {
     let mut leverage_levels = spot_account().leverage_levels;
     leverage_levels[..3].copy_from_slice(&[2.0, 3.0, 5.0]);
     NtAccount {
-        assets: 30_000.0,
-        liabilities: 20_000.0,
-        equity: 10_000.0,
+        assets: amount("30000.00"),
+        liabilities: amount("20000.00"),
+        equity: amount("10000.00"),
+        settled_cash: amount("2500.00"),
+        unsettled_cash: amount("750.00"),
         margin_level: 1.5,
         margin_call_level: 1.25,
         normal_level: 1.75,
@@ -199,8 +223,6 @@ fn margin_account() -> NtAccount {
         margin_call: 1,
         margin_account: 1,
         has_settlement: 1,
-        settled_cash: 2_500.0,
-        unsettled_cash: 750.0,
         ..spot_account()
     }
 }
@@ -214,21 +236,23 @@ fn step_request() -> (Vec<u8>, Value) {
     let holdings = [
         NtHolding {
             asset: raw(10),
-            free: 1_000.5,
-            frozen: 24.25,
+            // Eight places, as a venue reports a balance: a whole number past 32 bits, so the second word is used.
+            free: amount("1000.50000000"),
+            frozen: amount("24.25"),
             reserved: [0; 2],
         },
         NtHolding {
             asset: raw(11),
-            free: 0.125,
-            frozen: 0.0,
+            // A token with eighteen places: a whole number past 64 bits, so all three words are used.
+            free: amount("1234567890.123456789012345678"),
+            frozen: amount("0"),
             reserved: [0; 2],
         },
     ];
     let liability = NtLiability {
         asset: raw(10),
-        borrowed: 19_990.0,
-        interest: 10.0,
+        borrowed: amount("19990.00"),
+        interest: amount("10.00"),
         reserved: [0; 2],
     };
     request(
@@ -251,9 +275,9 @@ fn step_reply() -> (Vec<u8>, Value) {
         order_id: [0; 16],
         oco_group: [0; 16],
         ticker: [0; 16],
-        quantity: 0.0,
-        trigger_price: f64::NAN,
-        limit_price: f64::NAN,
+        quantity: NtDecimal::ZERO,
+        trigger_price: NtDecimal::ABSENT,
+        limit_price: NtDecimal::ABSENT,
         tif_expiry_us: 0,
         kind: tag::ACTION_CANCEL,
         side: 0,
@@ -268,9 +292,9 @@ fn step_reply() -> (Vec<u8>, Value) {
         NtAction {
             oco_group: raw(22),
             ticker: raw(1),
-            quantity: 2.0,
-            trigger_price: 98.5,
-            limit_price: 98.25,
+            quantity: amount("2.000"),
+            trigger_price: amount("98.50"),
+            limit_price: amount("98.25"),
             tif_expiry_us: 1_700_086_400_000_000,
             kind: tag::ACTION_SUBMIT,
             side: tag::SIDE_SELL,
@@ -296,9 +320,9 @@ fn step_reply() -> (Vec<u8>, Value) {
                 "order_id": id(record.order_id),
                 "oco_group": id(record.oco_group),
                 "ticker": id(record.ticker),
-                "quantity": number(record.quantity),
-                "trigger_price": number(record.trigger_price),
-                "limit_price": number(record.limit_price),
+                "quantity": text(&record.quantity),
+                "trigger_price": text(&record.trigger_price),
+                "limit_price": text(&record.limit_price),
                 "tif_expiry_us": record.tif_expiry_us,
                 "kind": record.kind,
                 "side": record.side,
@@ -318,9 +342,9 @@ fn fills() -> (Vec<u8>, Value) {
             parent: raw(21),
             ticker: raw(1),
             fee_asset: raw(10),
-            price: 98.25,
-            quantity: 0.5,
-            fee: 0.0625,
+            price: amount("98.25"),
+            quantity: amount("0.500"),
+            fee: amount("0.0625"),
             time_us: 1_700_000_030_000_000,
             side: tag::SIDE_SELL,
             _pad: [0; 7],
@@ -331,9 +355,9 @@ fn fills() -> (Vec<u8>, Value) {
             parent: [0; 16],
             ticker: raw(2),
             fee_asset: raw(11),
-            price: 5.5,
-            quantity: 4.0,
-            fee: 0.004,
+            price: amount("5.5"),
+            quantity: amount("4"),
+            fee: amount("0.004"),
             time_us: 1_700_000_031_000_000,
             side: tag::SIDE_BUY,
             _pad: [0; 7],
@@ -351,9 +375,9 @@ fn fills() -> (Vec<u8>, Value) {
                 "parent": id(record.parent),
                 "ticker": id(record.ticker),
                 "fee_asset": id(record.fee_asset),
-                "price": number(record.price),
-                "quantity": number(record.quantity),
-                "fee": number(record.fee),
+                "price": text(&record.price),
+                "quantity": text(&record.quantity),
+                "fee": text(&record.fee),
                 "time_us": record.time_us,
                 "side": record.side,
             })

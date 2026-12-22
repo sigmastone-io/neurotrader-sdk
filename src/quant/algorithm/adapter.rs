@@ -11,7 +11,7 @@ use neurotrader_market_data::{AssetId, Ticker, TickerId};
 use crate::quant::OHLC;
 use crate::quant::algorithm::{AlgorithmId, Category, Definition};
 use crate::quant::indicators::IndicatorSet;
-use crate::trading::{AccountView, Action, FillReport, Holding, Order};
+use crate::trading::{AccountView, Action, FillReport, Holding, InstrumentRules, Order};
 
 /// Trait defining the interface for trading algorithms.
 ///
@@ -176,6 +176,23 @@ pub trait Adapter: DynClone + Send + Sync {
     /// Optional to implement: an algorithm that decides nothing at random has nothing to do with it.
     fn seed(&mut self, seed: u64) {
         let _ = seed;
+    }
+
+    /// The rules of the instruments this instance trades: the tick of their prices, the step of their quantities and the minimums of an
+    /// order, per ticker ([`InstrumentRules`]).
+    ///
+    /// Supplied before [`initialize`](Self::initialize), and again if a venue changes them during a run. Every ticker the instance reads
+    /// has an entry or is an instrument without rules, which an algorithm reads as [`InstrumentRules::none`]; an operation that needs a
+    /// rule such an instrument does not have answers with an error, and the algorithm falls back on what it does without one.
+    ///
+    /// The broker holds every order to the same rules. It floors a quantity to the step, refuses a price that is off the tick and
+    /// refuses an order under a minimum, in a backtest as at the venue. An algorithm that keeps these and sizes with them sends what the
+    /// broker accepts: it sells the balance floored to the step ([`InstrumentRules::sellable`]) and puts a computed level on the tick
+    /// ([`InstrumentRules::price`]).
+    ///
+    /// Optional to implement. The default keeps nothing, which is the right answer for an algorithm that places no order.
+    fn rules(&mut self, rules: &HashMap<TickerId, InstrumentRules>) {
+        let _ = rules;
     }
 
     /// Prepares this instance for a run against `tickers`.

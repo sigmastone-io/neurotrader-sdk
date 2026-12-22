@@ -17,6 +17,7 @@ pub mod order;
 pub mod order_side;
 pub mod order_status;
 pub mod order_type;
+pub mod rules;
 pub mod time_in_force;
 
 pub use account::{AccountView, Liability, MarginTerms, Settlement};
@@ -27,4 +28,5 @@ pub use order::{FillTotals, OcoGroupId, Order, OrderId, SPOT_LEVERAGE};
 pub use order_side::OrderSide;
 pub use order_status::OrderStatus;
 pub use order_type::OrderType;
+pub use rules::{FinerTick, InstrumentRules, RulesError};
 pub use time_in_force::TimeInForce;

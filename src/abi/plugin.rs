@@ -331,18 +331,21 @@ pub unsafe fn call(handle: u64, method: u32, in_ptr: *const u8, in_len: usize, o
                 },
                 Err(_) => Status::InvalidInput.as_raw(),
             },
-            Method::Setup => match tickers(payload) {
-                Ok(tickers) => match instance.adapter.initialize(tickers) {
-                    // The series names, in the order `Step` will report their values. The host
-                    // derives the same list from the declaration and compares the two here, once,
-                    // which is what makes the one unkeyed array of the hot path safe.
-                    Ok(()) => match serde_json::to_vec(&instance.adapter.indicator_columns()) {
-                        Ok(json) => unsafe { write_out(&json, out, capacity, out_len) },
-                        Err(_) => Status::Internal.as_raw(),
-                    },
-                    Err(error) => unsafe { refuse(&error.to_string(), out, capacity, out_len) },
-                },
-                Err(status) => status.as_raw(),
+            Method::Setup => match serde_json::from_slice::<SetupRequest>(payload) {
+                Ok(request) => {
+                    instance.adapter.rules(&request.rules);
+                    match instance.adapter.initialize(request.tickers) {
+                        // The series names, in the order `Step` will report their values. The host
+                        // derives the same list from the declaration and compares the two here, once,
+                        // which is what makes the one unkeyed array of the hot path safe.
+                        Ok(()) => match serde_json::to_vec(&instance.adapter.indicator_columns()) {
+                            Ok(json) => unsafe { write_out(&json, out, capacity, out_len) },
+                            Err(_) => Status::Internal.as_raw(),
+                        },
+                        Err(error) => unsafe { refuse(&error.to_string(), out, capacity, out_len) },
+                    }
+                }
+                Err(_) => Status::InvalidInput.as_raw(),
             },
             Method::Parameters => unsafe { write_json(instance.adapter.parameters().as_ref(), out, capacity, out_len) },
             Method::Indicators => match instance.adapter.indicators() {
@@ -388,6 +391,7 @@ fn setup_hosted(instance: &mut Instance, request: SetupRequest) -> Result<(), Al
         None => {}
     }
     instance.hosted = Some(count);
+    instance.adapter.rules(&request.rules);
     instance.adapter.setup(request.tickers)
 }
 
@@ -479,7 +483,12 @@ unsafe fn step(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: 
         }
         instance.holdings.clear();
         for record in request.holdings {
-            instance.holdings.insert(record.asset_id(), record.holding());
+            match record.holding() {
+                Ok(holding) => {
+                    instance.holdings.insert(record.asset_id(), holding);
+                }
+                Err(_) => return Status::InvalidInput.as_raw(),
+            }
         }
         instance.orders.clear();
         for record in request.orders {
@@ -488,10 +497,9 @@ unsafe fn step(instance: &mut Instance, payload: &[u8], out: *mut u8, capacity: 
                 Err(_) => return Status::InvalidInput.as_raw(),
             }
         }
-        // A host built before margin sends no record, and what it runs is a spot account.
-        instance.account = match request.account {
-            Some(record) => record.view(request.liabilities),
-            None => AccountView::default(),
+        instance.account = match request.account.view(request.liabilities) {
+            Ok(account) => account,
+            Err(_) => return Status::InvalidInput.as_raw(),
         };
 
         // `run` and not `step`: the provided body is what feeds this candle to the declared

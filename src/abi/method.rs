@@ -24,16 +24,19 @@ pub enum Method {
     /// In: the tickers, as JSON. Out: nothing, or a refusal message.
     Validate = 1,
 
-    /// In: the tickers, as JSON. Out: the ordered series names this instance will emit, as a JSON
-    /// array of strings.
+    /// In: a [`SetupRequest`](super::SetupRequest), as JSON: the tickers, the rules of their
+    /// instruments, and the series the host computes. Out: the ordered series names this instance
+    /// will emit, as a JSON array of strings.
     ///
     /// The reply is what makes the one positional array of `Step` safe. Indicator values arrive as a
     /// bare `f64` array in declaration order, and a host that merely assumed that order would record
     /// one series under another's name and never fail; instead it compares this list against the one
     /// it derives from the declaration itself, once, before the first candle.
     ///
-    /// For an algorithm with [`host_indicators`](crate::quant::algorithm::Definition::host_indicators) set, in: a
-    /// [`SetupRequest`](super::SetupRequest), as JSON. Out: nothing, since the host wrote the list.
+    /// For an algorithm with [`host_indicators`](crate::quant::algorithm::Definition::host_indicators) set, out: nothing, since the host
+    /// wrote the list and sent it in the request.
+    ///
+    /// The rules reach the algorithm through [`Adapter::rules`](crate::quant::algorithm::Adapter::rules) before its `setup` runs.
     Setup = 2,
 
     /// In: [`StepRequestHeader`](super::StepRequestHeader) and its arrays. Out:
@@ -64,18 +67,11 @@ pub enum Method {
     /// In: a [`FillsHeader`](super::FillsHeader) and its [`NtFill`](super::NtFill) array. Out:
     /// nothing. The second method that speaks records rather than JSON, for the same reason `Step`
     /// does: it is per candle. Sent only on a step that has fills to report, before that step.
-    ///
-    /// Added after version 2 with no bump: a plugin built before it answers
-    /// [`Status::UnknownMethod`](super::Status::UnknownMethod), which the host takes as "not
-    /// interested" and stops sending. Such a plugin is limited, not misread.
     Fills = 8,
 
     /// In: a tool [frame](super::tool) of the context and the inputs. Out: a frame of the outputs,
     /// or a refusal message. Sent to an instance of a tool at the point `after_run` or
     /// `across_runs`, which is what decides which inputs the frame holds.
-    ///
-    /// The four tool methods arrived after version 2 with no bump, for the reason `Fills` did: a
-    /// library built before them publishes no tool, so no host has an instance to send them to.
     ToolCompute = 9,
 
     /// In: a tool frame of the context alone. Out: nothing, or a refusal message. Sent to an

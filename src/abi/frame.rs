@@ -24,11 +24,8 @@ pub const BUFFER_ALIGN: usize = 8;
 
 /// What the host sends: how many of each array follows.
 ///
-/// The arrays come in the order of the fields, then one [`NtAccount`] record, then the liabilities.
-/// `liability_count` sits in what was the header's padding word, and the account record follows the
-/// arrays a version-2 plugin reads, so a request from a host that predates margin is one with no
-/// account and no liabilities, and a request to a plugin that predates them is one whose tail it
-/// never looks at.
+/// The candles, the holdings and the open orders come in the order of the first three fields, then
+/// one [`NtAccount`] record, which is always there, then the liabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
 pub struct StepRequestHeader {
@@ -56,17 +53,14 @@ pub struct StepReplyHeader {
 const _: () = assert!(size_of::<StepReplyHeader>() == 16);
 
 impl StepRequestHeader {
-    /// How many bytes the three arrays a version-2 plugin reads occupy, header included.
-    pub const fn arrays_len(&self) -> usize {
-        size_of::<Self>()
-            + self.candle_count as usize * size_of::<NtCandle>()
-            + self.holding_count as usize * size_of::<NtHolding>()
-            + self.order_count as usize * size_of::<NtOrderView>()
-    }
-
     /// How many bytes a request with these counts occupies, account record and liabilities included.
     pub const fn encoded_len(&self) -> usize {
-        self.arrays_len() + size_of::<NtAccount>() + self.liability_count as usize * size_of::<NtLiability>()
+        request_len(
+            self.candle_count as usize,
+            self.holding_count as usize,
+            self.order_count as usize,
+            self.liability_count as usize,
+        )
     }
 }
 
@@ -193,9 +187,7 @@ pub struct StepRequest<'a> {
     pub candles: &'a [NtCandle],
     pub holdings: &'a [NtHolding],
     pub orders: &'a [NtOrderView],
-    /// `None` from a host built before margin, which sent the three arrays and nothing after them.
-    /// The plugin's side reads that as a spot account.
-    pub account: Option<&'a NtAccount>,
+    pub account: &'a NtAccount,
     pub liabilities: &'a [NtLiability],
     /// What follows the liabilities: the values of the series the host computes, or nothing. Whoever reads them holds their number to
     /// the series `Setup` listed, since no count travels with them.
@@ -204,16 +196,15 @@ pub struct StepRequest<'a> {
 
 /// Reads a request back, borrowing the arrays in place.
 ///
-/// The three arrays are required and sized by the header. The account record and the liabilities
-/// behind them are read when the payload carries them, and a payload that ends with the arrays is
-/// accepted as one from a host that predates them.
+/// Everything the header sizes is required: the three arrays, the account record and the
+/// liabilities. What follows them is the values of the series the host computes, or nothing.
 pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
     check(input, size_of::<StepRequestHeader>())?;
     let header: StepRequestHeader = read_one(input, 0);
-    let arrays = header.arrays_len();
-    if input.len() < arrays {
+    let needed = header.encoded_len();
+    if input.len() < needed {
         return Err(AbiError::LengthMismatch {
-            expected: arrays,
+            expected: needed,
             actual: input.len(),
         });
     }
@@ -222,24 +213,6 @@ pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
     let candles = read_all::<NtCandle>(input, &mut at, header.candle_count as usize);
     let holdings = read_all::<NtHolding>(input, &mut at, header.holding_count as usize);
     let orders = read_all::<NtOrderView>(input, &mut at, header.order_count as usize);
-
-    if input.len() == arrays {
-        return Ok(StepRequest {
-            candles,
-            holdings,
-            orders,
-            account: None,
-            liabilities: &[],
-            indicators: &[],
-        });
-    }
-    let needed = header.encoded_len();
-    if input.len() < needed {
-        return Err(AbiError::LengthMismatch {
-            expected: needed,
-            actual: input.len(),
-        });
-    }
     let account = read_ref::<NtAccount>(input, &mut at);
     let liabilities = read_all::<NtLiability>(input, &mut at, header.liability_count as usize);
     let tail = input.len() - needed;
@@ -254,7 +227,7 @@ pub fn decode_request(input: &[u8]) -> Result<StepRequest<'_>, AbiError> {
         candles,
         holdings,
         orders,
-        account: Some(account),
+        account,
         liabilities,
         indicators,
     })

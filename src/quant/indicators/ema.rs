@@ -39,7 +39,7 @@ impl Indicator<f64> for EMA {
     }
 
     fn update(&mut self, data: &OHLC, _: &()) -> f64 {
-        let close_price = data.close();
+        let close_price = data.close_f64();
         let ema_current = match self.ema_previous {
             Some(prev) => (close_price - prev) * self.multiplier + prev,
             None => close_price, // First EMA value is just the close price

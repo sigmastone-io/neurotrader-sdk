@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::DateTime;
 use neurotrader_market_data::{AssetId, Catalog, Ticker, TickerId};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -91,10 +92,10 @@ impl Adapter for Breakout {
         let upper = self.indicators.value(self.upper.expect("setup found it"));
         market
             .iter()
-            .filter(|(_, candle)| candle.close() > upper)
+            .filter(|(_, candle)| candle.close_f64() > upper)
             .map(|(ticker, _)| Action::SubmitOrder {
                 initiator: AlgorithmInstanceId::default(),
-                order: Order::new_market_order(*ticker, OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled),
+                order: Order::new_market_order(*ticker, OrderSide::Buy, Decimal::ONE, TimeInForce::GoodTillCanceled),
             })
             .collect()
     }
@@ -205,7 +206,11 @@ fn step(handle: u64, ticker: &Ticker, close: f64, values: &[f64]) -> Result<(usi
 }
 
 fn candle(close: f64) -> OHLC {
-    OHLC::from_timestamp_micros(0, close, close, close, close, 1.0, 59_999_999, close, 1, 0.0, 0.0)
+    let (opened, closed) = (
+        DateTime::from_timestamp_micros(0).unwrap(),
+        DateTime::from_timestamp_micros(59_999_999).unwrap(),
+    );
+    OHLC::from_f64(opened, close, close, close, close, 1.0, closed, close, 1, 0.0, 0.0).expect("a price a test wrote")
 }
 
 fn ticker() -> &'static Ticker {
@@ -221,6 +226,7 @@ fn set_up_hosted() -> (u64, IndicatorSet) {
     let set = IndicatorSet::build(std::str::from_utf8(&declaration).unwrap(), &tickers).unwrap();
     let request = SetupRequest {
         tickers,
+        rules: HashMap::new(),
         series: set.entries(),
     };
     let (status, reply) = call(handle, Method::Setup, &serde_json::to_vec(&request).unwrap());
@@ -254,7 +260,11 @@ fn the_manifest_names_who_opted_in_and_says_nothing_where_nobody_did() {
 fn the_hosts_values_decide_what_the_plugins_own_would() {
     let (hosted, mut set) = set_up_hosted();
     let own = instance(OWN_ID);
-    let (status, columns) = call(own, Method::Setup, &serde_json::to_vec(&[ticker()]).unwrap());
+    let request = SetupRequest {
+        tickers: vec![ticker().clone()],
+        ..SetupRequest::default()
+    };
+    let (status, columns) = call(own, Method::Setup, &serde_json::to_vec(&request).unwrap());
     assert_eq!(status, Status::Ok.as_raw());
     assert_eq!(
         serde_json::from_slice::<Vec<String>>(&columns).unwrap(),
@@ -311,20 +321,30 @@ fn only_the_algorithms_own_state_crosses() {
     }
 }
 
-/// The other payload of `Setup`, sent to the wrong kind of algorithm, is malformed and not half-read.
+/// `Setup` has one payload for both kinds. The bare list of tickers that the version before this one sent to an algorithm with its own
+/// indicators is malformed for either, and not half-read. What differs is the answer: an algorithm with its own indicators names its
+/// series, and one whose indicators the host computes names nothing.
 #[test]
-fn each_kind_takes_its_own_setup_payload() {
+fn both_kinds_take_the_same_setup_payload() {
     let bare = serde_json::to_vec(&[ticker()]).unwrap();
+    for id in [HOSTED_ID, OWN_ID] {
+        let handle = instance(id);
+        assert_eq!(call(handle, Method::Setup, &bare).0, Status::InvalidInput.as_raw());
+        unsafe { nt_instance_free(handle) };
+    }
+
     let object = serde_json::to_vec(&SetupRequest {
         tickers: vec![ticker().clone()],
+        rules: HashMap::new(),
         series: Vec::new(),
     })
     .unwrap();
-    for (id, payload) in [(HOSTED_ID, bare), (OWN_ID, object)] {
-        let handle = instance(id);
-        assert_eq!(call(handle, Method::Setup, &payload).0, Status::InvalidInput.as_raw());
-        unsafe { nt_instance_free(handle) };
-    }
+    let handle = instance(OWN_ID);
+    let (status, reply) = call(handle, Method::Setup, &object);
+    assert_eq!(status, Status::Ok.as_raw());
+    let named: Vec<String> = serde_json::from_slice(&reply).expect("the series it will report, by name");
+    assert!(!named.is_empty());
+    unsafe { nt_instance_free(handle) };
 }
 
 #[test]

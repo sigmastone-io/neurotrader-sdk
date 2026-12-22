@@ -19,30 +19,36 @@
 //! account at this candle, in the run's reporting asset and at this candle's prices. A strategy that
 //! recomputes them from the holdings will get the same numbers; one that keeps its own copy will
 //! eventually disagree with the broker's, and the broker's is the one that liquidates.
+//!
+//! **The money is exact and the ratios are not.** Assets, liabilities, equity, what is owed and the settled cash are amounts an
+//! algorithm sizes a loan from and the broker checks an order against, so both sides hold the same [`Decimal`]. The margin level, the
+//! three bars and the leverage levels are ratios and stay `f64`.
 
 use std::collections::HashMap;
 
 use neurotrader_market_data::AssetId;
 use serde::{Deserialize, Serialize};
 
+use crate::decimal::Decimal;
+
 /// What the account owes in one asset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Liability {
     /// Principal owed, in the asset.
-    pub borrowed: f64,
+    pub borrowed: Decimal,
     /// Interest accrued on it and not yet paid, in the same asset. Repayment settles this first.
-    pub interest: f64,
+    pub interest: Decimal,
 }
 
 impl Liability {
     /// Principal and interest together, in the asset.
-    pub fn total(&self) -> f64 {
+    pub fn total(&self) -> Decimal {
         self.borrowed + self.interest
     }
 
     /// Whether anything at all is owed.
     pub fn is_zero(&self) -> bool {
-        self.total() <= 0.0
+        !self.total().is_positive()
     }
 }
 
@@ -90,9 +96,9 @@ impl MarginTerms {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settlement {
     /// Cash that may be spent, in the reporting asset.
-    pub settled: f64,
+    pub settled: Decimal,
     /// Proceeds of sales that have not settled yet, in the reporting asset.
-    pub unsettled: f64,
+    pub unsettled: Decimal,
 }
 
 /// The account as the broker values it at this candle, beyond the per-asset balances.
@@ -106,12 +112,12 @@ pub struct Settlement {
 pub struct AccountView {
     /// Everything held, free and frozen, valued in the reporting asset. What net worth was before
     /// the account could owe anything.
-    pub assets: f64,
+    pub assets: Decimal,
     /// Everything owed — principal and accrued interest — valued the same way.
-    pub liabilities: f64,
+    pub liabilities: Decimal,
     /// `assets - liabilities`: what the account is actually worth, and what a margin run reports as
     /// its net worth. May be negative between a gap and the liquidation that follows it.
-    pub equity: f64,
+    pub equity: Decimal,
     /// `assets / liabilities`, the figure the call and liquidation thresholds are stated against.
     /// Positive infinity when nothing is owed.
     pub margin_level: f64,
@@ -134,9 +140,9 @@ impl Default for AccountView {
     /// A spot account holding nothing: no liabilities, an infinite margin level, no terms.
     fn default() -> Self {
         Self {
-            assets: 0.0,
-            liabilities: 0.0,
-            equity: 0.0,
+            assets: Decimal::ZERO,
+            liabilities: Decimal::ZERO,
+            equity: Decimal::ZERO,
             margin_level: f64::INFINITY,
             margin_call: false,
             liquidated: false,
@@ -174,10 +180,67 @@ impl AccountView {
     /// the *loan*, not for the order: an order borrows only what the free balance cannot deliver, so
     /// a buy may be larger than this by the cash already held. Zero on a spot account, for a level
     /// not on offer, and whenever equity is not positive.
-    pub fn borrowing_capacity(&self, leverage: f64) -> f64 {
-        if !self.offers(leverage) || leverage <= 1.0 || !self.equity.is_finite() || self.equity <= 0.0 {
-            return 0.0;
+    ///
+    /// The level is read as the decimal it was written as (`3.3` is three and three tenths), so the
+    /// figure is exact and is the one the broker holds the loan to.
+    pub fn borrowing_capacity(&self, leverage: f64) -> Decimal {
+        if !self.offers(leverage) || leverage <= 1.0 || !self.equity.is_positive() {
+            return Decimal::ZERO;
         }
-        (self.equity * (leverage - 1.0) - self.liabilities).max(0.0)
+        let Some(level) = Decimal::from_f64(leverage) else {
+            return Decimal::ZERO;
+        };
+        self.equity
+            .checked_mul(level - Decimal::ONE)
+            .and_then(|bound| bound.checked_sub(self.liabilities))
+            .map_or(Decimal::ZERO, |capacity| capacity.max(Decimal::ZERO))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn the_capacity_for_a_loan_is_exact() {
+        let view = AccountView {
+            assets: d("1500"),
+            liabilities: d("500"),
+            equity: d("1000"),
+            margin_level: 3.0,
+            terms: Some(MarginTerms {
+                leverage_levels: vec![2.0, 3.3],
+                margin_call_level: 1.3,
+                normal_level: 1.5,
+                liquidation_level: 1.1,
+            }),
+            ..AccountView::default()
+        };
+        assert_eq!(view.borrowing_capacity(2.0), d("500"));
+        assert_eq!(
+            view.borrowing_capacity(3.3),
+            d("1800"),
+            "3.3 - 1 is 2.3 exactly here, and 2.3000000000000003 in f64"
+        );
+        assert_eq!(view.borrowing_capacity(5.0), Decimal::ZERO, "a level that is not on offer");
+        assert_eq!(view.borrowing_capacity(1.0), Decimal::ZERO);
+        assert_eq!(
+            AccountView::default().borrowing_capacity(2.0),
+            Decimal::ZERO,
+            "a spot account borrows nothing"
+        );
+        assert!(Liability::default().is_zero());
+        assert_eq!(
+            Liability {
+                borrowed: d("0.5"),
+                interest: d("0.00000001")
+            }
+            .total(),
+            d("0.50000001")
+        );
     }
 }

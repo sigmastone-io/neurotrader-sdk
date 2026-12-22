@@ -56,16 +56,16 @@ impl Indicator<f64> for ATR {
     }
 
     fn update(&mut self, data: &OHLC, _: &()) -> f64 {
-        let close = data.close();
+        let close = data.close_f64();
         let Some(previous) = self.previous_close.replace(close) else {
             // Nothing to measure a gap against yet. A range of `high - low` would be a usable number
             // and the wrong one: it is not the true range, and TA-Lib does not report one here either.
             return f64::NAN;
         };
 
-        let range = (data.high() - data.low())
-            .max((data.high() - previous).abs())
-            .max((data.low() - previous).abs());
+        let range = (data.high_f64() - data.low_f64())
+            .max((data.high_f64() - previous).abs())
+            .max((data.low_f64() - previous).abs());
 
         if self.ranges < self.period {
             self.ranges += 1;

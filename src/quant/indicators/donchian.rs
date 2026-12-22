@@ -65,8 +65,8 @@ impl Indicator<Channel> for Donchian {
     }
 
     fn update(&mut self, data: &OHLC, _: &()) -> Channel {
-        self.highs.push_back(data.high());
-        self.lows.push_back(data.low());
+        self.highs.push_back(data.high_f64());
+        self.lows.push_back(data.low_f64());
         if self.highs.len() > self.period {
             self.highs.pop_front();
             self.lows.pop_front();

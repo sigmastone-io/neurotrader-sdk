@@ -118,7 +118,7 @@ impl Indicator<Macd> for MACD {
     }
 
     fn update(&mut self, data: &OHLC, _: &()) -> Macd {
-        let close = data.close();
+        let close = data.close_f64();
         let slow = self.slow.update(close);
 
         // The two legs are made to *begin together*, on the candle the slow one completes. The fast

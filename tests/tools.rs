@@ -725,7 +725,7 @@ fn the_executions_of_a_bar_follow_its_round_trips() {
 /// A candle in which no two fields are alike.
 fn candle(day: i64, seed: f64) -> OHLC {
     let opened = start() + Duration::days(day);
-    OHLC::new(
+    OHLC::from_f64(
         opened,
         seed + 1.0,
         seed + 2.0,
@@ -738,6 +738,7 @@ fn candle(day: i64, seed: f64) -> OHLC {
         seed + 8.0,
         seed + 9.0,
     )
+    .expect("prices a test wrote")
 }
 
 fn instrument(seed: u128) -> TickerId {
