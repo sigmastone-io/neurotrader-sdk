@@ -48,6 +48,8 @@ use rust_decimal::RoundingStrategy;
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::wide::Wide;
+
 /// An exact decimal number: a whole number of up to 96 bits, a scale of 0 to 28 places, and a sign.
 ///
 /// Two decimals of the same value are equal whatever their scales are: `1.50 == 1.5`, and they hash alike. The scale is kept through
@@ -287,6 +289,42 @@ impl Decimal {
     /// [`MAX_SCALE`](Self::MAX_SCALE). This is how a record of the plugin boundary is read.
     pub(crate) fn from_parts(lo: u32, mid: u32, hi: u32, negative: bool, scale: u32) -> Option<Self> {
         (scale <= Self::MAX_SCALE).then(|| Self::clean(rust_decimal::Decimal::from_parts(lo, mid, hi, negative, scale)))
+    }
+
+    /// The whole number without its sign: the value times `10^scale`, from zero up.
+    pub(crate) fn whole(self) -> Wide {
+        Wide::from_u128(self.0.mantissa().unsigned_abs())
+    }
+
+    /// `whole / 10^scale` with the sign given, or `None` where no decimal has that value.
+    ///
+    /// The places are kept where they fit. Zeros at the end are dropped only as far as they have to be, for a scale above
+    /// [`MAX_SCALE`](Self::MAX_SCALE) or a whole number beyond 96 bits, and a digit that is not zero is never dropped.
+    pub(crate) fn from_whole(mut whole: Wide, mut scale: u32, negative: bool) -> Option<Self> {
+        const LARGEST: u128 = (1 << 96) - 1;
+        loop {
+            let fits = whole.to_u128().filter(|value| *value <= LARGEST);
+            if let Some(value) = fits
+                && scale <= Self::MAX_SCALE
+            {
+                return Some(Self::clean(rust_decimal::Decimal::from_parts(
+                    value as u32,
+                    (value >> 32) as u32,
+                    (value >> 64) as u32,
+                    negative,
+                    scale,
+                )));
+            }
+            if scale == 0 {
+                return None;
+            }
+            let (tenth, rest) = whole.tenth();
+            if rest != 0 {
+                return None;
+            }
+            whole = tenth;
+            scale -= 1;
+        }
     }
 
     /// A zero has no sign here, so that it prints as `0` and has one form at the plugin boundary.
