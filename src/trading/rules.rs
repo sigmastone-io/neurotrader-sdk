@@ -20,11 +20,20 @@
 //! # Each operation has one definition
 //!
 //! The operations are defined mathematically and not by an implementation, so that the SDKs of other languages give the same answer.
-//! Each one is on [`InstrumentRules`], and the definitions are on the methods.
+//! Each one is on [`InstrumentRules`], and the definitions are on the methods. They are computed on whole numbers, so an intermediate
+//! value is never rounded: an operation gives its exact answer, or [`RulesError::Overflow`] where no decimal holds that answer.
+//!
+//! A result that lies on a grid carries the places of that grid. On a tick of `0.01` a price comes back as `50600.00`, and on a step of
+//! `0.00001` a quantity as `0.00019`, which is how the venue writes them. The value does not depend on the places, and two decimals of
+//! one value are equal.
+//!
+//! `frames/rules.json` holds cases of every operation with their answers as text. The tests of this crate and of the SDKs in the other
+//! languages all read that one file.
 
 use serde::{Deserialize, Serialize};
 
 use crate::decimal::{Decimal, Rounding, ToDecimal};
+use crate::wide::Wide;
 
 /// Why an operation on an instrument has no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -43,6 +52,19 @@ pub enum RulesError {
 
     #[error("the result does not fit in a decimal")]
     Overflow,
+}
+
+impl RulesError {
+    /// A word for the reason that does not change, which the SDKs of the other languages use too.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            RulesError::NoTick => "no_tick",
+            RulesError::NoStep => "no_step",
+            RulesError::NotANumber => "not_a_number",
+            RulesError::PriceNotPositive => "price_not_positive",
+            RulesError::Overflow => "overflow",
+        }
+    }
 }
 
 /// The finer tick of a low price, where a venue's grid depends on the price.
@@ -121,26 +143,24 @@ impl InstrumentRules {
         }
     }
 
-    /// The largest multiple of the step that is not above `quantity`.
+    /// The largest multiple of the step that is not above `quantity`, with the places of the step.
     ///
     /// A quantity is floored and never rounded up, so a buy never spends more than was meant and a sell never delivers more than is held.
     /// What is left of a sale is under one step and stays in the account.
     pub fn floor_quantity(&self, quantity: Decimal) -> Result<Decimal, RulesError> {
-        let step = self.quantity_step.ok_or(RulesError::NoStep)?;
-        quantity.to_multiple(step, Rounding::Down).ok_or(RulesError::Overflow)
+        on_grid(quantity, self.quantity_step.ok_or(RulesError::NoStep)?, Rounding::Down)
     }
 
-    /// The multiple of the tick that applies at `value`, in the direction given.
+    /// The multiple of the tick that applies at `value`, in the direction given, with the places of that tick.
     ///
     /// This is how a value that came from an indicator, or from a division, becomes the price of an order. `value` is a [`Decimal`] or an
-    /// `f64`. A stop computed as `50599.99999999999` is `50600` on a tick of `0.01` with [`Rounding::Nearest`].
+    /// `f64`. A stop computed as `50599.99999999999` is `50600.00` on a tick of `0.01` with [`Rounding::Nearest`].
     ///
     /// The broker never moves a price itself: a price off the grid is refused, since a moved price is a different order. The direction is
     /// therefore the algorithm's to choose, and it chooses it here.
     pub fn price(&self, value: impl ToDecimal, rounding: Rounding) -> Result<Decimal, RulesError> {
         let value = value.to_decimal().ok_or(RulesError::NotANumber)?;
-        let tick = self.tick_at(value)?;
-        value.to_multiple(tick, rounding).ok_or(RulesError::Overflow)
+        on_grid(value, self.tick_at(value)?, rounding)
     }
 
     /// Whether `price` is a multiple of the tick that applies at it.
@@ -148,9 +168,13 @@ impl InstrumentRules {
         Ok(price.is_multiple_of(self.tick_at(price)?))
     }
 
-    /// The exact product of a quantity and a price.
+    /// The exact product of a quantity and a price, or [`RulesError::Overflow`] where no decimal holds it.
+    ///
+    /// The product is never rounded, which is where this differs from `quantity * price`: the operator rounds a product of more than 28
+    /// places. The result has the places of both together, less the zeros at its end that would not fit.
     pub fn notional(&self, quantity: Decimal, price: Decimal) -> Result<Decimal, RulesError> {
-        quantity.checked_mul(price).ok_or(RulesError::Overflow)
+        let whole = quantity.whole().times(price.whole()).ok_or(RulesError::Overflow)?;
+        Decimal::from_whole(whole, quantity.scale() + price.scale(), quantity.is_negative() != price.is_negative()).ok_or(RulesError::Overflow)
     }
 
     /// What one order can sell of `balance` at `price`: the balance floored to the step and held to the largest quantity, or `None` where
@@ -173,12 +197,22 @@ impl InstrumentRules {
             return Err(RulesError::PriceNotPositive);
         }
         let step = self.quantity_step.ok_or(RulesError::NoStep)?;
-        let mut quantity = self.floor_quantity(cash.checked_div(price).ok_or(RulesError::Overflow)?)?;
-        // The quotient is rounded to 28 digits and may have reached a step the cash does not pay for.
-        while quantity.is_positive() && self.notional(quantity, price)? > cash {
-            quantity = quantity.checked_sub(step).ok_or(RulesError::Overflow)?;
+        if !step.is_positive() {
+            return Err(RulesError::Overflow);
         }
-        let quantity = self.capped(quantity)?;
+        // The number of whole steps in cash / (price * step), with every scale brought to the same side. No quotient of decimals is
+        // taken, since that is rounded to 28 digits and can reach a step the cash does not pay for.
+        let steps = (|| {
+            let cash_scaled = cash.whole().times_power_of_ten(price.scale() + step.scale())?;
+            let cost_of_a_step = price.whole().times(step.whole())?.times_power_of_ten(cash.scale())?;
+            let (mut steps, rest) = cash_scaled.divided_by(cost_of_a_step);
+            // Cash below zero goes down as well, which is away from zero.
+            if cash.is_negative() && !rest.is_zero() {
+                steps = steps.plus(Wide::ONE)?;
+            }
+            Decimal::from_whole(steps.times(step.whole())?, step.scale(), cash.is_negative())
+        })();
+        let quantity = self.capped(steps.ok_or(RulesError::Overflow)?)?;
         self.orderable(quantity, price)
     }
 
@@ -196,12 +230,55 @@ impl InstrumentRules {
             return Ok(None);
         }
         if let Some(min) = self.notional_min
-            && self.notional(quantity, price)? < min
+            && product_is_below(quantity, price, min).ok_or(RulesError::Overflow)?
         {
             return Ok(None);
         }
         Ok(Some(quantity))
     }
+}
+
+/// The multiple of `step` in the direction given, with the places of the step.
+///
+/// The value and the step are brought to the same number of places and divided as whole numbers. The rest of that division decides the
+/// direction, so no rounded quotient is involved.
+fn on_grid(value: Decimal, step: Decimal, rounding: Rounding) -> Result<Decimal, RulesError> {
+    if !step.is_positive() {
+        return Err(RulesError::Overflow);
+    }
+    let multiple = (|| {
+        let places = value.scale().max(step.scale());
+        let whole = value.whole().times_power_of_ten(places - value.scale())?;
+        let unit = step.whole().times_power_of_ten(places - step.scale())?;
+        // The division is one of numbers without a sign, so it goes towards zero, and `away` is the other neighbour. Below zero that is
+        // the lower one.
+        let (mut count, rest) = whole.divided_by(unit);
+        let negative = value.is_negative();
+        let away = match rounding {
+            Rounding::Down => negative && !rest.is_zero(),
+            Rounding::Up => !negative && !rest.is_zero(),
+            Rounding::Nearest => rest.plus(rest)? >= unit,
+        };
+        if away {
+            count = count.plus(Wide::ONE)?;
+        }
+        Decimal::from_whole(count.times(step.whole())?, step.scale(), negative)
+    })();
+    multiple.ok_or(RulesError::Overflow)
+}
+
+/// Whether `quantity * price` is below `least`, compared as whole numbers, because the exact product can have more places than a decimal.
+/// `None` where the numbers are wider than the arithmetic here, which no decimal makes them.
+fn product_is_below(quantity: Decimal, price: Decimal, least: Decimal) -> Option<bool> {
+    let product = quantity.whole().times(price.whole())?.times_power_of_ten(least.scale())?;
+    let needed = least.whole().times_power_of_ten(quantity.scale() + price.scale())?;
+    let product_is_negative = !product.is_zero() && quantity.is_negative() != price.is_negative();
+    Some(match (product_is_negative, least.is_negative()) {
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => product < needed,
+        (true, true) => product > needed,
+    })
 }
 
 #[cfg(test)]

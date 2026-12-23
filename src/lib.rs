@@ -65,6 +65,7 @@ pub mod determinism;
 pub mod logging;
 pub mod quant;
 pub mod trading;
+mod wide;
 
 /// The `tracing` crate the host was built against.
 ///
