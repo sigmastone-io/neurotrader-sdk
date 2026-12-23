@@ -17,7 +17,7 @@ use neurotrader_market_data::{AssetId, Ticker, TickerId};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use neurotrader_sdk::abi::{Manifest, Method, NtAccount, NtLiability, Status, frame};
+use neurotrader_sdk::abi::{Manifest, Method, NtAccount, NtLiability, SetupRequest, Status, frame};
 use neurotrader_sdk::prelude::*;
 use neurotrader_sdk::quant::OHLC;
 
@@ -38,6 +38,11 @@ struct Toy {
     /// The margin level the last step showed, so the test can check the account crossed.
     margin_level_seen: f64,
     levels_seen: usize,
+    /// The free balance the last step showed, as text, so the test can check it crossed exactly.
+    balance_seen: Option<String>,
+    /// The tick the host supplied for the ticker, and whether it had arrived when `setup` ran.
+    tick_seen: Option<String>,
+    rules_came_first: bool,
 }
 
 impl Toy {
@@ -86,8 +91,13 @@ impl Adapter for Toy {
         Ok(())
     }
 
+    fn rules(&mut self, rules: &HashMap<TickerId, InstrumentRules>) {
+        self.tick_seen = rules.values().next().and_then(|rules| rules.price_tick).map(|tick| tick.to_string());
+    }
+
     fn setup(&mut self, _tickers: Vec<Ticker>) -> Result<(), AlgorithmError> {
         self.seen = 0;
+        self.rules_came_first = self.tick_seen.is_some();
         Ok(())
     }
 
@@ -100,6 +110,7 @@ impl Adapter for Toy {
     ) -> Vec<Action> {
         self.seen += 1;
         self.holdings_seen = holdings.len();
+        self.balance_seen = holdings.values().next().map(|holding| holding.free().to_string());
         self.orders_seen = open_orders.len();
         self.margin_level_seen = account.margin_level;
         self.levels_seen = account.terms.as_ref().map(|terms| terms.leverage_levels.len()).unwrap_or(0);
@@ -111,7 +122,7 @@ impl Adapter for Toy {
         };
         vec![Action::SubmitOrder {
             initiator: AlgorithmInstanceId::default(),
-            order: Order::new_market_order(*ticker, OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled),
+            order: Order::new_market_order(*ticker, OrderSide::Buy, Decimal::ONE, TimeInForce::GoodTillCanceled),
         }]
     }
 
@@ -126,6 +137,9 @@ impl Adapter for Toy {
             "fills": self.fills_seen,
             "margin_level": self.margin_level_seen,
             "levels": self.levels_seen,
+            "balance": self.balance_seen,
+            "tick": self.tick_seen,
+            "rules_came_first": self.rules_came_first,
         }))
     }
 
@@ -200,12 +214,24 @@ fn new_instance(id: Uuid, parameters: Option<Value>, seed: u64) -> Result<u64, i
     if status == Status::Ok.as_raw() { Ok(handle) } else { Err(status) }
 }
 
-fn ticker_json() -> Vec<u8> {
-    // One real ticker from the catalog: `setup` and `validate` take the tickers the run resolved,
-    // and building one by hand would be testing this file's idea of a ticker rather than the wire.
+/// What `Setup` carries: the ticker the run resolved, and the rules of its instrument.
+fn setup_json() -> Vec<u8> {
+    // One real ticker from the catalog: `setup` takes the tickers the run resolved, and building one
+    // by hand would be testing this file's idea of a ticker rather than the wire.
     let catalog = neurotrader_market_data::Catalog;
-    let ticker = catalog.tickers().first().expect("the catalog has tickers");
-    serde_json::to_vec(&vec![ticker]).expect("a ticker is serializable")
+    let ticker = catalog.tickers().first().expect("the catalog has tickers").clone();
+    let rules = InstrumentRules {
+        price_tick: Some("0.01".parse().unwrap()),
+        quantity_step: Some("0.00001".parse().unwrap()),
+        notional_min: Some("5".parse().unwrap()),
+        ..InstrumentRules::none()
+    };
+    let request = SetupRequest {
+        rules: HashMap::from([(*ticker.id(), rules)]),
+        tickers: vec![ticker],
+        series: Vec::new(),
+    };
+    serde_json::to_vec(&request).expect("a setup request is serializable")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -298,28 +324,30 @@ fn an_algorithm_that_refuses_says_why() {
 #[test]
 fn a_step_carries_the_arrays_across_and_brings_actions_back() {
     let handle = new_instance(Uuid::from_u128(TOY_ID), Some(json!({ "buy_on": 1 })), 7).expect("the toy is published");
-    let tickers = ticker_json();
+    let tickers = setup_json();
     assert_eq!(call(handle, Method::Setup, &tickers).0, Status::Ok.as_raw());
 
     let ticker = TickerId::from(Uuid::from_u128(42));
     let candles = [neurotrader_sdk::abi::NtCandle::new(&ticker, &OHLC::one())];
+    // A balance no `f64` holds: what the algorithm reads is this figure and not the nearest one.
+    let balance: Decimal = "1000.12345678901234567".parse().unwrap();
     let holdings = [neurotrader_sdk::abi::NtHolding::new(
         &AssetId::from(Uuid::from_u128(7)),
-        &Holding::new(1_000.0),
+        &Holding::new(balance),
     )];
 
     let view = AccountView {
-        assets: 1_000.0,
-        liabilities: 400.0,
-        equity: 600.0,
+        assets: Decimal::from(1_000),
+        liabilities: Decimal::from(400),
+        equity: Decimal::from(600),
         margin_level: 2.5,
         margin_call: false,
         liquidated: false,
         borrowings: HashMap::from([(
             AssetId::from(Uuid::from_u128(7)),
             neurotrader_sdk::trading::Liability {
-                borrowed: 400.0,
-                interest: 0.0,
+                borrowed: Decimal::from(400),
+                interest: Decimal::ZERO,
             },
         )]),
         terms: Some(neurotrader_sdk::trading::MarginTerms {
@@ -349,6 +377,8 @@ fn a_step_carries_the_arrays_across_and_brings_actions_back() {
     assert_eq!(actions.len(), 1, "the toy buys on its first candle");
     assert_eq!(actions[0].kind, neurotrader_sdk::abi::record::tag::ACTION_SUBMIT);
     assert_eq!(actions[0].ticker, ticker.0.into_bytes(), "the ticker it saw is the ticker it traded");
+    assert_eq!(actions[0].quantity.value("quantity"), Ok(Decimal::ONE));
+    assert!(actions[0].limit_price.is_absent(), "a market order names no price");
     assert!(values.is_empty(), "an algorithm that declares no indicators reports no values");
 
     // The account crossed beside the arrays: the toy saw the margin level and the two levels on offer.
@@ -357,6 +387,48 @@ fn a_step_carries_the_arrays_across_and_brings_actions_back() {
     let state: Value = serde_json::from_slice(&payload).expect("state is JSON");
     assert_eq!(state["algorithm"]["margin_level"], 2.5);
     assert_eq!(state["algorithm"]["levels"], 2);
+    assert_eq!(
+        state["algorithm"]["balance"], "1000.12345678901234567",
+        "the balance crossed digit for digit"
+    );
+
+    unsafe { nt_instance_free(handle) };
+}
+
+/// The rules of an instrument cross in `Setup`, as text, and reach the algorithm before its `setup`
+/// runs, so that it can size from them there. A step that leaves out the account record, or a
+/// `Setup` that is the bare list of tickers of the version before this one, is refused.
+#[test]
+fn the_rules_reach_the_algorithm_before_its_setup() {
+    let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
+
+    let payload: Value = serde_json::from_slice(&setup_json()).unwrap();
+    let rules = payload["rules"].as_object().expect("the rules are keyed by ticker");
+    assert_eq!(
+        rules.values().next().unwrap()["price_tick"],
+        "0.01",
+        "an amount in the rules is text: {payload}"
+    );
+    assert!(
+        rules.values().next().unwrap().get("price_max").is_none(),
+        "a rule the venue does not have is left out"
+    );
+
+    assert_eq!(call(handle, Method::Setup, &setup_json()).0, Status::Ok.as_raw());
+    let (_, state) = call(handle, Method::StoreState, &[]);
+    let state: Value = serde_json::from_slice(&state).unwrap();
+    assert_eq!(state["algorithm"]["tick"], "0.01");
+    assert_eq!(state["algorithm"]["rules_came_first"], true);
+
+    let bare = serde_json::to_vec(&payload["tickers"]).unwrap();
+    assert_eq!(call(handle, Method::Setup, &bare).0, Status::InvalidInput.as_raw());
+
+    let candles = [neurotrader_sdk::abi::NtCandle::new(&TickerId::from(Uuid::from_u128(42)), &OHLC::one())];
+    let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0, 0));
+    let written =
+        frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], request.as_mut_slice()).expect("sized for it");
+    let without_account = &request.as_slice()[..written - size_of::<NtAccount>()];
+    assert_eq!(call(handle, Method::Step, without_account).0, Status::InvalidInput.as_raw());
 
     unsafe { nt_instance_free(handle) };
 }
@@ -369,15 +441,13 @@ fn a_step_carries_the_arrays_across_and_brings_actions_back() {
 #[test]
 fn a_step_whose_reply_did_not_fit_is_not_run_a_second_time() {
     let handle = new_instance(Uuid::from_u128(TOY_ID), Some(json!({ "buy_on": 1 })), 7).expect("the toy is published");
-    call(handle, Method::Setup, &ticker_json());
+    call(handle, Method::Setup, &setup_json());
 
     let candles = [neurotrader_sdk::abi::NtCandle::new(&TickerId::from(Uuid::from_u128(42)), &OHLC::one())];
-    // No account record at all, as a host built before margin sends it: the toy still steps, on a
-    // spot account.
     let mut request = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0, 0));
     let written =
         frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], request.as_mut_slice()).expect("sized for it");
-    let request = &request.as_slice()[..written - size_of::<NtAccount>()];
+    let request = &request.as_slice()[..written];
 
     // A buffer that cannot hold one action, so the first attempt must come back short.
     let mut tiny = frame::AlignedBuffer::with_capacity(16);
@@ -426,7 +496,7 @@ fn aligned(payload: &[u8]) -> Vec<u64> {
 #[test]
 fn state_goes_out_and_comes_back() {
     let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
-    let tickers = ticker_json();
+    let tickers = setup_json();
     call(handle, Method::Setup, &tickers);
 
     let saved = json!({ "algorithm": { "seen": 12, "seed": 1 } });
@@ -476,7 +546,7 @@ fn freeing_the_same_handle_twice_is_refused_the_second_time() {
 #[test]
 fn fills_reach_the_algorithm_and_an_unknown_tag_is_refused_by_name() {
     let handle = new_instance(Uuid::from_u128(TOY_ID), None, 1).expect("the toy is published");
-    assert_eq!(call(handle, Method::Setup, &ticker_json()).0, Status::Ok.as_raw());
+    assert_eq!(call(handle, Method::Setup, &setup_json()).0, Status::Ok.as_raw());
 
     let report = neurotrader_sdk::trading::FillReport {
         order: neurotrader_sdk::trading::OrderId::new(),
@@ -484,9 +554,9 @@ fn fills_reach_the_algorithm_and_an_unknown_tag_is_refused_by_name() {
         ticker: TickerId::from(Uuid::from_u128(42)),
         side: OrderSide::Buy,
         fill: neurotrader_sdk::trading::Fill {
-            price: 100.0,
-            quantity: 1.0,
-            fee: 0.1,
+            price: Decimal::from(100),
+            quantity: Decimal::ONE,
+            fee: "0.1".parse().unwrap(),
             fee_asset: AssetId::from(Uuid::from_u128(7)),
             timestamp: chrono::Utc::now(),
         },

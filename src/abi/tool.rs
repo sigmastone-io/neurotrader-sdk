@@ -386,10 +386,10 @@ fn push_series(words: &mut Vec<u64>, series: &PriceSeries<'_>) {
     for candle in series.candles() {
         words.extend([
             candle.open_time().timestamp_micros() as u64,
-            candle.open().to_bits(),
-            candle.high().to_bits(),
-            candle.low().to_bits(),
-            candle.close().to_bits(),
+            candle.open_f64().to_bits(),
+            candle.high_f64().to_bits(),
+            candle.low_f64().to_bits(),
+            candle.close_f64().to_bits(),
             candle.volume().to_bits(),
             candle.close_time().timestamp_micros() as u64,
             candle.quote_asset_volume().to_bits(),
@@ -401,7 +401,7 @@ fn push_series(words: &mut Vec<u64>, series: &PriceSeries<'_>) {
 }
 
 fn read_candle(words: &[u64]) -> Result<OHLC, AbiError> {
-    Ok(OHLC::new(
+    OHLC::from_f64(
         time(words[0])?,
         f64::from_bits(words[1]),
         f64::from_bits(words[2]),
@@ -413,7 +413,8 @@ fn read_candle(words: &[u64]) -> Result<OHLC, AbiError> {
         words[8],
         f64::from_bits(words[9]),
         f64::from_bits(words[10]),
-    ))
+    )
+    .ok_or(AbiError::BadAmount("price of a candle"))
 }
 
 /// The price series of one call or one bar, decoded. The candles of all of them are in one vector,

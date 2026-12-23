@@ -14,7 +14,10 @@ use neurotrader_market_data::{AssetId, TickerId};
 use uuid::Uuid;
 
 use neurotrader_sdk::abi::record::tag;
-use neurotrader_sdk::abi::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView, frame};
+use neurotrader_sdk::abi::{
+    AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtDecimal, NtFill, NtHolding, NtLiability, NtOrderView, frame,
+};
+use neurotrader_sdk::decimal::Decimal;
 use neurotrader_sdk::quant::OHLC;
 use neurotrader_sdk::trading::{
     AccountView, Action, Fill, FillReport, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderType, Settlement, TimeInForce,
@@ -28,10 +31,14 @@ fn asset() -> AssetId {
     AssetId::from(Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000))
 }
 
+fn d(text: &str) -> Decimal {
+    text.parse().expect("a decimal written in a test")
+}
+
 /// A round trip is checked on the bytes rather than with `==`.
 ///
-/// Two reasons, and the second is the point. A record carries `NaN` in the price slots its order
-/// type does not use, and `NaN != NaN`, so a derived equality reports two identical records as
+/// Two reasons, and the second is the point. A record carries `NaN` in the thresholds a spot account
+/// does not have, and `NaN != NaN`, so a derived equality reports two identical records as
 /// different. And byte equality is the only thing a fixed layout actually promises: it is what a
 /// plugin on the far side will read.
 fn bytes_of<T>(values: &[T]) -> &[u8] {
@@ -44,13 +51,14 @@ fn bytes_of<T>(values: &[T]) -> &[u8] {
 /// against another would read every field but the first at the wrong offset.
 #[test]
 fn the_records_are_the_size_the_abi_says_they_are() {
-    assert_eq!(size_of::<NtHolding>(), 48);
-    assert_eq!(size_of::<NtCandle>(), 128);
-    assert_eq!(size_of::<NtOrderView>(), 160);
-    assert_eq!(size_of::<NtAction>(), 112);
-    assert_eq!(size_of::<NtFill>(), 120);
-    assert_eq!(size_of::<NtAccount>(), 144);
-    assert_eq!(size_of::<NtLiability>(), 48);
+    assert_eq!(size_of::<NtDecimal>(), 16);
+    assert_eq!(size_of::<NtHolding>(), 64);
+    assert_eq!(size_of::<NtCandle>(), 192);
+    assert_eq!(size_of::<NtOrderView>(), 216);
+    assert_eq!(size_of::<NtAction>(), 136);
+    assert_eq!(size_of::<NtFill>(), 144);
+    assert_eq!(size_of::<NtAccount>(), 200);
+    assert_eq!(size_of::<NtLiability>(), 64);
     assert_eq!(size_of::<frame::StepRequestHeader>(), 16);
     assert_eq!(size_of::<frame::StepReplyHeader>(), 16);
     assert_eq!(size_of::<frame::FillsHeader>(), 16);
@@ -76,21 +84,119 @@ fn every_record_is_a_multiple_of_the_buffer_alignment() {
     }
 }
 
+/// The bytes of an amount are the contract a reader in another language is written against: the scale
+/// in bits 16 to 23 of the first word, the sign in its top bit, then the whole number, lowest word
+/// first.
+#[test]
+fn an_amount_is_sixteen_bytes_whose_layout_is_fixed() {
+    let record = NtDecimal::new(d("-50600.01"));
+    assert_eq!(
+        bytes_of(&[record]),
+        [0x00, 0x00, 0x02, 0x80, 0xa1, 0x35, 0x4d, 0x00, 0, 0, 0, 0, 0, 0, 0, 0],
+        "5,060,001 is 0x004d35a1, at two places, negative"
+    );
+    assert_eq!(record.value("price"), Ok(d("-50600.01")));
+
+    // The largest whole number fills all three words, and the smallest amount uses the whole scale.
+    let largest = d("79228162514264337593543950335");
+    assert_eq!(
+        NtDecimal::new(largest),
+        NtDecimal {
+            flags: 0,
+            lo: u32::MAX,
+            mid: u32::MAX,
+            hi: u32::MAX
+        }
+    );
+    assert_eq!(NtDecimal::new(largest).value("amount"), Ok(largest));
+    let smallest = d("0.0000000000000000000000000001");
+    assert_eq!(
+        NtDecimal::new(smallest),
+        NtDecimal {
+            flags: 28 << 16,
+            lo: 1,
+            mid: 0,
+            hi: 0
+        }
+    );
+    assert_eq!(NtDecimal::new(smallest).value("amount"), Ok(smallest));
+
+    // The places a venue wrote are kept, and a zero has no sign.
+    assert_eq!(
+        NtDecimal::new(d("50600.00")).value("price").map(|price| price.to_string()),
+        Ok("50600.00".to_owned())
+    );
+    assert_eq!(NtDecimal::new(d("0") * d("-1")), NtDecimal::ZERO);
+    assert_eq!(NtDecimal::ZERO.value("amount"), Ok(Decimal::ZERO));
+}
+
+/// Absence is every bit of the first word, which no amount has. Any other first word that is not an
+/// amount is refused, never read as the nearest thing it could mean.
+#[test]
+fn an_absent_amount_is_not_a_number_and_a_malformed_one_is_refused() {
+    assert!(NtDecimal::ABSENT.is_absent());
+    assert_eq!(NtDecimal::ABSENT.get("price"), Ok(None));
+    assert_eq!(NtDecimal::optional(None), NtDecimal::ABSENT);
+    assert_eq!(NtDecimal::optional(Some(d("1.5"))).get("price"), Ok(Some(d("1.5"))));
+    assert_eq!(
+        NtDecimal::ABSENT.value("quantity"),
+        Err(AbiError::BadAmount("quantity")),
+        "a required amount cannot be absent"
+    );
+
+    let beyond_the_scale = NtDecimal {
+        flags: 29 << 16,
+        lo: 1,
+        mid: 0,
+        hi: 0,
+    };
+    assert_eq!(beyond_the_scale.get("price"), Err(AbiError::BadAmount("price")));
+    let stray_bits = NtDecimal {
+        flags: 1,
+        lo: 1,
+        mid: 0,
+        hi: 0,
+    };
+    assert_eq!(stray_bits.get("price"), Err(AbiError::BadAmount("price")));
+    // The eight bytes of an `f64` are an amount only by accident: 50600.01 has bits in the first word that no amount has. This is a
+    // check of one record and no more. What keeps a writer of the older layout out is the version of the ABI.
+    let bits = 50_600.01_f64.to_bits();
+    let an_f64 = NtDecimal {
+        flags: bits as u32,
+        lo: (bits >> 32) as u32,
+        mid: 0,
+        hi: 0,
+    };
+    assert_eq!(an_f64.get("price"), Err(AbiError::BadAmount("price")));
+}
+
 #[test]
 fn a_holding_carries_both_halves_of_its_balance() {
-    let mut original = Holding::new(1_000.0);
-    original.freeze(250.0).expect("the balance covers it");
+    let mut original = Holding::new(d("1000.00000000"));
+    original.freeze(d("250")).expect("the balance covers it");
 
-    let restored = NtHolding::new(&asset(), &original).holding();
+    let restored = NtHolding::new(&asset(), &original).holding().expect("a record this build wrote");
 
-    assert_eq!(restored.free(), 750.0);
-    assert_eq!(restored.frozen(), 250.0);
+    assert_eq!(restored.free(), d("750"));
+    assert_eq!(restored.frozen(), d("250"));
     assert_eq!(restored.sum(), original.sum());
+    assert_eq!(restored, original);
+}
+
+/// A balance below zero is not a balance. A record that carries one is malformed, and is refused
+/// before an algorithm sizes an order from it.
+#[test]
+fn a_holding_below_zero_is_refused() {
+    let mut record = NtHolding::new(&asset(), &Holding::new(d("1")));
+    record.frozen = NtDecimal::new(d("-1"));
+    assert_eq!(record.holding(), Err(AbiError::BadAmount("frozen balance")));
+    record.frozen = NtDecimal::ABSENT;
+    assert_eq!(record.holding(), Err(AbiError::BadAmount("frozen balance")));
 }
 
 #[test]
 fn a_holding_knows_which_asset_it_belongs_to() {
-    let record = NtHolding::new(&asset(), &Holding::new(1.0));
+    let record = NtHolding::new(&asset(), &Holding::new(d("1")));
     assert_eq!(record.asset_id(), asset());
 }
 
@@ -98,7 +204,19 @@ fn a_holding_knows_which_asset_it_belongs_to() {
 fn a_candle_survives_the_crossing_field_for_field() {
     let open = Utc.with_ymd_and_hms(2024, 3, 1, 0, 0, 0).unwrap();
     let close = Utc.with_ymd_and_hms(2024, 3, 1, 0, 59, 59).unwrap();
-    let original = OHLC::new(open, 100.0, 110.0, 95.0, 105.0, 12.5, close, 1_300.0, 42, 6.25, 650.0);
+    let original = OHLC::new(
+        open,
+        d("100.10"),
+        d("110.00"),
+        d("95.05"),
+        d("105.30"),
+        12.5,
+        close,
+        1_300.0,
+        42,
+        6.25,
+        650.0,
+    );
 
     let record = NtCandle::new(&ticker(), &original);
     let restored = record.candle().expect("a candle built from a real one is readable");
@@ -106,10 +224,18 @@ fn a_candle_survives_the_crossing_field_for_field() {
     assert_eq!(record.ticker_id(), ticker());
     assert_eq!(restored.open_time(), open);
     assert_eq!(restored.close_time(), close);
-    assert_eq!(restored.open(), 100.0);
-    assert_eq!(restored.high(), 110.0);
-    assert_eq!(restored.low(), 95.0);
-    assert_eq!(restored.close(), 105.0);
+    assert_eq!(restored.open(), d("100.1"));
+    assert_eq!(restored.high(), d("110"));
+    assert_eq!(restored.low(), d("95.05"));
+    assert_eq!(restored.close(), d("105.3"));
+    assert_eq!(restored.close().to_string(), "105.30", "with the places the venue wrote");
+    assert_eq!(
+        (restored.open_f64(), restored.high_f64(), restored.low_f64(), restored.close_f64()),
+        (100.1, 110.0, 95.05, 105.3),
+        "and each price again as the number an indicator reads"
+    );
+    assert_eq!((record.open_f64, record.close_f64), (100.1, 105.3));
+    assert_eq!(restored, original);
     assert_eq!(restored.volume(), 12.5);
     assert_eq!(restored.quote_asset_volume(), 1_300.0);
     assert_eq!(restored.number_of_trades(), 42);
@@ -133,14 +259,14 @@ fn a_candle_whose_timestamp_is_not_an_instant_is_refused() {
 fn every_order_type_round_trips_through_its_two_price_slots() {
     let cases = [
         OrderType::Market,
-        OrderType::Limit { price: 101.5 },
-        OrderType::StopMarket { stop_price: 99.0 },
+        OrderType::Limit { price: d("101.5") },
+        OrderType::StopMarket { stop_price: d("99") },
         OrderType::StopLimit {
-            stop_price: 99.0,
-            limit_price: 98.5,
+            stop_price: d("99"),
+            limit_price: d("98.5"),
         },
-        OrderType::TakeProfit { trigger_price: 120.0 },
-        OrderType::StopLoss { trigger_price: 80.0 },
+        OrderType::TakeProfit { trigger_price: d("120") },
+        OrderType::StopLoss { trigger_price: d("80") },
     ];
 
     for expected in cases {
@@ -148,23 +274,36 @@ fn every_order_type_round_trips_through_its_two_price_slots() {
         let view = NtOrderView::new(&order);
         assert_eq!(view.order_type().expect("a type this build wrote"), expected);
     }
+
+    let market = NtOrderView::new(&order_of(OrderType::Market));
+    assert!(
+        market.trigger_price.is_absent() && market.limit_price.is_absent(),
+        "a market order carries no price at all"
+    );
+    let limit = NtOrderView::new(&order_of(OrderType::Limit { price: d("101.5") }));
+    assert!(limit.trigger_price.is_absent(), "a limit order has no trigger");
 }
 
 fn order_of(order_type: OrderType) -> Order {
     match order_type {
-        OrderType::Market => Order::new_market_order(ticker(), OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled),
-        OrderType::Limit { price } => Order::new_limit_order(ticker(), OrderSide::Buy, 1.0, price, TimeInForce::GoodTillCanceled),
+        OrderType::Market => Order::new_market_order(ticker(), OrderSide::Buy, Decimal::ONE, TimeInForce::GoodTillCanceled),
+        OrderType::Limit { price } => Order::new_limit_order(ticker(), OrderSide::Buy, Decimal::ONE, price, TimeInForce::GoodTillCanceled),
         OrderType::StopMarket { stop_price } => {
-            Order::new_stop_market_order(ticker(), OrderSide::Buy, 1.0, stop_price, TimeInForce::GoodTillCanceled)
+            Order::new_stop_market_order(ticker(), OrderSide::Buy, Decimal::ONE, stop_price, TimeInForce::GoodTillCanceled)
         }
-        OrderType::StopLimit { stop_price, limit_price } => {
-            Order::new_stop_limit_order(ticker(), OrderSide::Buy, 1.0, stop_price, limit_price, TimeInForce::GoodTillCanceled)
-        }
+        OrderType::StopLimit { stop_price, limit_price } => Order::new_stop_limit_order(
+            ticker(),
+            OrderSide::Buy,
+            Decimal::ONE,
+            stop_price,
+            limit_price,
+            TimeInForce::GoodTillCanceled,
+        ),
         OrderType::TakeProfit { trigger_price } => {
-            Order::new_take_profit_order(ticker(), OrderSide::Buy, 1.0, trigger_price, TimeInForce::GoodTillCanceled)
+            Order::new_take_profit_order(ticker(), OrderSide::Buy, Decimal::ONE, trigger_price, TimeInForce::GoodTillCanceled)
         }
         OrderType::StopLoss { trigger_price } => {
-            Order::new_stop_loss_order(ticker(), OrderSide::Buy, 1.0, trigger_price, TimeInForce::GoodTillCanceled)
+            Order::new_stop_loss_order(ticker(), OrderSide::Buy, Decimal::ONE, trigger_price, TimeInForce::GoodTillCanceled)
         }
     }
 }
@@ -174,7 +313,7 @@ fn order_of(order_type: OrderType) -> Order {
 #[test]
 fn a_good_till_date_keeps_its_date() {
     let expiry = Utc.with_ymd_and_hms(2024, 12, 31, 23, 59, 59).unwrap();
-    let order = Order::new_limit_order(ticker(), OrderSide::Sell, 2.0, 100.0, TimeInForce::GoodTillDate(expiry));
+    let order = Order::new_limit_order(ticker(), OrderSide::Sell, d("2"), d("100"), TimeInForce::GoodTillDate(expiry));
 
     let view = NtOrderView::new(&order);
 
@@ -184,7 +323,7 @@ fn a_good_till_date_keeps_its_date() {
 /// `Day` carries no value and took the next free tag, so it crosses in both records as a bare tag.
 #[test]
 fn a_day_order_crosses_as_its_own_tag() {
-    let order = Order::new_limit_order(ticker(), OrderSide::Buy, 10.0, 180.0, TimeInForce::Day);
+    let order = Order::new_limit_order(ticker(), OrderSide::Buy, d("10"), d("180"), TimeInForce::Day);
 
     let view = NtOrderView::new(&order);
     assert_eq!(view.time_in_force, tag::TIF_DAY);
@@ -199,7 +338,7 @@ fn a_day_order_crosses_as_its_own_tag() {
 
 #[test]
 fn an_order_view_carries_its_links_and_leaves_the_absent_ones_empty() {
-    let mut order = Order::new_market_order(ticker(), OrderSide::Buy, 3.0, TimeInForce::GoodTillCanceled);
+    let mut order = Order::new_market_order(ticker(), OrderSide::Buy, d("3"), TimeInForce::GoodTillCanceled);
     let group = OcoGroupId::new();
     order.set_oco_group(group);
 
@@ -215,28 +354,38 @@ fn an_order_view_carries_its_links_and_leaves_the_absent_ones_empty() {
 /// the individual executions.
 #[test]
 fn a_partially_filled_order_reports_what_is_left() {
-    let mut order = Order::new_market_order(ticker(), OrderSide::Buy, 10.0, TimeInForce::GoodTillCanceled);
+    let mut order = Order::new_market_order(ticker(), OrderSide::Buy, d("10"), TimeInForce::GoodTillCanceled);
     order.fill(neurotrader_sdk::trading::Fill {
-        price: 50.0,
-        quantity: 4.0,
-        fee: 0.2,
+        price: d("50.25"),
+        quantity: d("4"),
+        fee: d("0.2"),
         fee_asset: asset(),
         timestamp: Utc::now(),
     });
 
     let view = NtOrderView::new(&order);
 
-    assert_eq!(view.filled_quantity, 4.0);
-    assert_eq!(view.filled_notional, 200.0);
-    assert_eq!(view.fees, 0.2);
-    assert_eq!(view.remaining_quantity(), 6.0);
-    assert_eq!(view.average_fill_price(), Some(50.0));
+    assert_eq!(view.filled_quantity.value("filled quantity"), Ok(d("4")));
+    assert_eq!(view.filled_notional.value("filled notional"), Ok(d("201")));
+    assert_eq!(view.fees.value("fees"), Ok(d("0.2")));
+
+    // The order a plugin hands its algorithm answers from those totals, exactly.
+    let restored = view.order().expect("a record this build wrote");
+    assert!(restored.fills().is_empty(), "the executions themselves do not cross");
+    assert_eq!(restored.quantity(), d("10"));
+    assert_eq!(restored.filled_quantity(), d("4"));
+    assert_eq!(restored.filled_notional(), d("201"));
+    assert_eq!(restored.total_fees(), d("0.2"));
+    assert_eq!(restored.remaining_quantity(), d("6"));
+    assert_eq!(restored.average_fill_price(), Some(50.25));
 }
 
 #[test]
 fn an_untouched_order_has_no_average_price_rather_than_a_zero_one() {
-    let order = Order::new_market_order(ticker(), OrderSide::Buy, 10.0, TimeInForce::GoodTillCanceled);
-    assert_eq!(NtOrderView::new(&order).average_fill_price(), None);
+    let order = Order::new_market_order(ticker(), OrderSide::Buy, d("10"), TimeInForce::GoodTillCanceled);
+    let restored = NtOrderView::new(&order).order().expect("a record this build wrote");
+    assert_eq!(restored.average_fill_price(), None);
+    assert_eq!(restored.remaining_quantity(), d("10"));
 }
 
 /// The host mints the order id, exactly as a real broker does, so a submission carries none. What it
@@ -248,8 +397,8 @@ fn a_submission_carries_its_group_but_not_an_id() {
     let record = NtAction::submit(
         &ticker(),
         &OrderSide::Sell,
-        &OrderType::StopLoss { trigger_price: 90.0 },
-        1.5,
+        &OrderType::StopLoss { trigger_price: d("90") },
+        d("1.5"),
         &TimeInForce::GoodTillCanceled,
         Some(&group),
         1.0,
@@ -262,8 +411,8 @@ fn a_submission_carries_its_group_but_not_an_id() {
     };
     assert_eq!(order.ticker(), &ticker());
     assert_eq!(order.side(), &OrderSide::Sell);
-    assert_eq!(order.quantity(), 1.5);
-    assert_eq!(order.order_type(), &OrderType::StopLoss { trigger_price: 90.0 });
+    assert_eq!(order.quantity(), d("1.5"));
+    assert_eq!(order.order_type(), &OrderType::StopLoss { trigger_price: d("90") });
     assert_eq!(order.oco_group(), Some(&group));
 }
 
@@ -296,45 +445,52 @@ fn a_tag_this_build_does_not_know_is_refused() {
         }
     );
 
-    let mut view = NtOrderView::new(&Order::new_market_order(ticker(), OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled));
+    let mut view = NtOrderView::new(&Order::new_market_order(
+        ticker(),
+        OrderSide::Buy,
+        Decimal::ONE,
+        TimeInForce::GoodTillCanceled,
+    ));
     view.side = 7;
     assert_eq!(view.side(), Err(AbiError::UnknownTag { field: "side", value: 7 }));
 }
 
-/// A price slot the type needs but the record left `NaN` is a malformed record, not an order at an
-/// undefined price: `NaN` is how absence is spelled, so a type that requires the field cannot have
-/// one.
+/// A price slot the type needs but the record left absent is a malformed record, not an order at an
+/// undefined price. The same holds for a quantity, which every submission needs.
 #[test]
 fn a_price_the_order_type_needs_cannot_be_absent() {
     let mut record = NtAction::submit(
         &ticker(),
         &OrderSide::Buy,
-        &OrderType::Limit { price: 10.0 },
-        1.0,
+        &OrderType::Limit { price: d("10") },
+        Decimal::ONE,
         &TimeInForce::GoodTillCanceled,
         None,
         1.0,
     );
-    record.limit_price = f64::NAN;
-
+    record.limit_price = NtDecimal::ABSENT;
     assert_eq!(record.action().unwrap_err(), AbiError::MissingPrice("limit"));
+
+    record.limit_price = NtDecimal::new(d("10"));
+    record.quantity = NtDecimal::ABSENT;
+    assert_eq!(record.action().unwrap_err(), AbiError::BadAmount("quantity of an order"));
 }
 
 /// The view of a margin account, as a host would build it: a loan in one asset, a call standing,
 /// three levels on offer.
 fn margin_view() -> AccountView {
     AccountView {
-        assets: 30_000.0,
-        liabilities: 20_000.0,
-        equity: 10_000.0,
+        assets: d("30000.00"),
+        liabilities: d("20000.00"),
+        equity: d("10000.00"),
         margin_level: 1.5,
         margin_call: true,
         liquidated: false,
         borrowings: std::collections::HashMap::from([(
             asset(),
             Liability {
-                borrowed: 1.0,
-                interest: 0.001,
+                borrowed: d("1"),
+                interest: d("0.00100000"),
             },
         )]),
         terms: Some(MarginTerms {
@@ -353,11 +509,11 @@ fn a_step_request_round_trips_every_array_and_the_account() {
         NtCandle::new(&ticker(), &OHLC::one()),
         NtCandle::new(&TickerId::from(Uuid::from_u128(2)), &OHLC::zero()),
     ];
-    let holdings = vec![NtHolding::new(&asset(), &Holding::new(500.0))];
+    let holdings = vec![NtHolding::new(&asset(), &Holding::new(d("500")))];
     let orders = vec![NtOrderView::new(&Order::new_market_order(
         ticker(),
         OrderSide::Buy,
-        1.0,
+        Decimal::ONE,
         TimeInForce::GoodTillCanceled,
     ))];
     let view = margin_view();
@@ -377,34 +533,34 @@ fn a_step_request_round_trips_every_array_and_the_account() {
     assert_eq!(bytes_of(request.candles), bytes_of(&candles));
     assert_eq!(bytes_of(request.holdings), bytes_of(&holdings));
     assert_eq!(bytes_of(request.orders), bytes_of(&orders));
-    assert_eq!(
-        bytes_of(std::slice::from_ref(request.account.expect("the account travelled"))),
-        bytes_of(&[account])
-    );
+    assert_eq!(bytes_of(std::slice::from_ref(request.account)), bytes_of(&[account]));
     assert_eq!(bytes_of(request.liabilities), bytes_of(&liabilities));
     assert_eq!(
-        request.account.unwrap().view(request.liabilities),
-        view,
+        request.account.view(request.liabilities),
+        Ok(view),
         "the view survives the crossing whole"
     );
 }
 
-/// A request that ends with the three arrays is what a host built before margin sends. It is not
-/// malformed: it is a spot account, and the plugin's side reads it as one.
+/// The account record is part of every request. One that ends with the three arrays is what a host of
+/// the version before this one wrote for a spot account, and it is refused: nothing of that version
+/// is read.
 #[test]
-fn a_request_without_an_account_record_is_a_spot_account() {
+fn a_request_without_an_account_record_is_refused() {
     let candles = vec![NtCandle::new(&ticker(), &OHLC::one())];
     let mut buffer = frame::AlignedBuffer::with_capacity(frame::request_len(1, 0, 0, 0));
     frame::encode_request(&candles, &[], &[], &NtAccount::new(&AccountView::default()), &[], buffer.as_mut_slice())
         .expect("the buffer was sized for it");
 
-    // Cut the record off, which is exactly the payload an older host writes.
     let arrays_only = &buffer.as_slice()[..frame::request_len(1, 0, 0, 0) - size_of::<NtAccount>()];
-    let request = frame::decode_request(arrays_only).expect("an older host's request still reads");
 
-    assert_eq!(request.candles.len(), 1);
-    assert_eq!(request.account, None);
-    assert!(request.liabilities.is_empty());
+    assert_eq!(
+        frame::decode_request(arrays_only),
+        Err(AbiError::LengthMismatch {
+            expected: frame::request_len(1, 0, 0, 0),
+            actual: frame::request_len(1, 0, 0, 0) - size_of::<NtAccount>()
+        })
+    );
 }
 
 /// The spot view is what a plugin is handed when there is no margin to speak of, and every figure on
@@ -416,46 +572,48 @@ fn a_spot_account_crosses_as_one() {
 
     assert_eq!(record.margin_account, 0);
     assert!(record.margin_call_level.is_nan(), "an absent threshold is NaN, never a plausible number");
-    assert_eq!(record.view(&[]), view);
+    assert_eq!(record.view(&[]), Ok(view.clone()));
     assert!(!view.is_margin_account());
     assert!(view.offers(1.0));
     assert!(!view.offers(2.0));
-    assert_eq!(view.borrowing_capacity(2.0), 0.0);
+    assert_eq!(view.borrowing_capacity(2.0), Decimal::ZERO);
 }
 
-/// A stock account's cash split crosses in what used to be the padding byte and the reserved tail,
-/// so the record keeps its size and an older host's zeros read as cash that settles at once.
+/// A stock account's cash split crosses with a flag that says it is there, and an account whose
+/// trades settle at once carries the flag unset and no split.
 #[test]
 fn settlement_crosses_and_its_absence_reads_as_none() {
     let view = AccountView {
         settlement: Some(Settlement {
-            settled: 2_500.0,
-            unsettled: 750.0,
+            settled: d("2500.00"),
+            unsettled: d("750.25"),
         }),
         ..AccountView::default()
     };
 
     let record = NtAccount::new(&view);
     assert_eq!(record.has_settlement, 1);
-    assert_eq!(record.view(&[]), view, "the split survives the crossing");
+    assert_eq!(record.view(&[]), Ok(view), "the split survives the crossing");
 
-    let older_host = NtAccount::new(&AccountView::default());
-    assert_eq!(older_host.has_settlement, 0);
-    assert_eq!(older_host.settled_cash, 0.0);
-    assert_eq!(older_host.view(&[]).settlement, None);
+    let at_once = NtAccount::new(&AccountView::default());
+    assert_eq!(at_once.has_settlement, 0);
+    assert_eq!(at_once.settled_cash, NtDecimal::ZERO);
+    assert_eq!(at_once.view(&[]).expect("a record this build wrote").settlement, None);
 }
 
-/// The view is serialized for the remote protocol and the journal; one written before settlement
-/// existed must still read, and one with no settlement must not grow the field.
+/// The view is serialized where a run is saved, with its money as text, and one with no settlement
+/// does not grow the field.
 #[test]
-fn a_view_without_settlement_serializes_as_before() {
+fn a_view_is_written_with_its_money_as_text_and_without_an_empty_settlement() {
     // A finite margin level: JSON has no infinity, so the default spot view does not round-trip
     // through `serde_json` whatever this field does.
     let json = serde_json::to_value(margin_view()).expect("a plain view serializes");
     assert!(json.get("settlement").is_none());
+    assert_eq!(json["equity"], "10000.00");
+    assert_eq!(json["margin_level"], 1.5, "a ratio stays a number");
 
     let read: AccountView = serde_json::from_value(json).expect("a view without the field reads");
-    assert_eq!(read.settlement, None);
+    assert_eq!(read, margin_view());
 }
 
 /// The view's helpers answer the two questions a strategy asks before placing a levered order.
@@ -468,11 +626,12 @@ fn the_view_says_what_is_on_offer_and_how_much_can_still_be_borrowed() {
     assert!(!view.offers(4.0), "a level the simulation does not list is refused");
     // Liabilities after the loan may reach equity * (leverage - 1): 10_000 * 2 = 20_000, which is
     // what is already owed, so a 3x order can borrow nothing more; a 5x one has 20_000 of room.
-    assert_eq!(view.borrowing_capacity(3.0), 0.0);
-    assert_eq!(view.borrowing_capacity(5.0), 20_000.0);
-    assert_eq!(view.borrowing_capacity(4.0), 0.0, "no capacity at a level not on offer");
-    assert_eq!(view.liability(&asset()).borrowed, 1.0);
-    assert_eq!(view.liability(&TickerId::from(Uuid::from_u128(9)).0.into()).total(), 0.0);
+    assert_eq!(view.borrowing_capacity(3.0), Decimal::ZERO);
+    assert_eq!(view.borrowing_capacity(5.0), d("20000"));
+    assert_eq!(view.borrowing_capacity(4.0), Decimal::ZERO, "no capacity at a level not on offer");
+    assert_eq!(view.liability(&asset()).borrowed, d("1"));
+    assert_eq!(view.liability(&asset()).total(), d("1.001"));
+    assert_eq!(view.liability(&TickerId::from(Uuid::from_u128(9)).0.into()).total(), Decimal::ZERO);
 }
 
 /// The ladder is capped so the record stays a fixed layout; a view that lists more than the record
@@ -486,14 +645,14 @@ fn the_leverage_ladder_fits_the_record() {
     let record = NtAccount::new(&view);
 
     assert_eq!(record.level_count as usize, MAX_LEVERAGE_LEVELS);
-    assert_eq!(record.view(&[]).terms.unwrap().leverage_levels.len(), MAX_LEVERAGE_LEVELS);
+    assert_eq!(record.view(&[]).unwrap().terms.unwrap().leverage_levels.len(), MAX_LEVERAGE_LEVELS);
 }
 
-/// Leverage took a word of the reserved tail, so it crosses in both records and a zero there — which
-/// is what every older writer put — reads as the spot level rather than as a refusal.
+/// Leverage crosses in both records, and a zero there — which is what a writer that sets no level
+/// leaves — reads as the spot level rather than as a refusal.
 #[test]
 fn leverage_crosses_in_both_records_and_a_zero_reads_as_spot() {
-    let order = Order::new_market_order(ticker(), OrderSide::Sell, 1.0, TimeInForce::GoodTillCanceled).with_leverage(3.0);
+    let order = Order::new_market_order(ticker(), OrderSide::Sell, Decimal::ONE, TimeInForce::GoodTillCanceled).with_leverage(3.0);
 
     let view = NtOrderView::new(&order);
     assert_eq!(view.leverage(), 3.0);
@@ -509,15 +668,20 @@ fn leverage_crosses_in_both_records_and_a_zero_reads_as_spot() {
     };
     assert_eq!(order.leverage(), 3.0);
 
-    let mut older = NtOrderView::new(&Order::new_market_order(ticker(), OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled));
+    let mut older = NtOrderView::new(&Order::new_market_order(
+        ticker(),
+        OrderSide::Buy,
+        Decimal::ONE,
+        TimeInForce::GoodTillCanceled,
+    ));
     older.leverage = 0.0;
     assert_eq!(older.leverage(), 1.0);
     let mut older = NtAction::cancel(&OrderId::new());
     older.kind = tag::ACTION_SUBMIT;
     older.ticker = ticker().0.into_bytes();
-    older.quantity = 1.0;
+    older.quantity = NtDecimal::new(Decimal::ONE);
     older.leverage = 0.0;
-    let Action::SubmitOrder { order, .. } = older.action().expect("a record an older plugin wrote") else {
+    let Action::SubmitOrder { order, .. } = older.action().expect("a record with no level set") else {
         panic!("a submit record must decode to a submission");
     };
     assert_eq!(order.leverage(), 1.0);
@@ -531,7 +695,7 @@ fn a_step_reply_round_trips_its_actions_and_its_values() {
             &ticker(),
             &OrderSide::Buy,
             &OrderType::Market,
-            2.0,
+            d("2"),
             &TimeInForce::GoodTillCanceled,
             None,
             1.0,
@@ -560,8 +724,8 @@ fn a_reply_preserves_the_order_the_actions_were_emitted_in() {
         NtAction::submit(
             &ticker(),
             &OrderSide::Sell,
-            &OrderType::StopMarket { stop_price: 95.0 },
-            1.0,
+            &OrderType::StopMarket { stop_price: d("95") },
+            Decimal::ONE,
             &TimeInForce::GoodTillCanceled,
             None,
             1.0,
@@ -631,13 +795,12 @@ fn a_payload_shorter_than_its_header_claims_is_refused() {
     assert_eq!(
         frame::decode_request(truncated),
         Err(AbiError::LengthMismatch {
-            expected: frame::request_len(2, 0, 0, 0) - size_of::<NtAccount>(),
+            expected: frame::request_len(2, 0, 0, 0),
             actual: frame::request_len(1, 0, 0, 0) - size_of::<NtAccount>()
         })
     );
 
-    // Long enough for the arrays but cut inside the account record: also refused, since the record
-    // is announced by the bytes being there at all and half of one is not a spot account.
+    // Long enough for the arrays but cut inside the account record: also refused.
     let torn = &buffer.as_slice()[..frame::request_len(2, 0, 0, 0) - 8];
     assert_eq!(
         frame::decode_request(torn),
@@ -673,9 +836,9 @@ fn a_fill_report_round_trips_with_and_without_its_parent() {
         ticker: ticker(),
         side: OrderSide::Buy,
         fill: Fill {
-            price: 101.5,
-            quantity: 0.25,
-            fee: 0.025375,
+            price: d("101.50"),
+            quantity: d("0.25"),
+            fee: d("0.025375"),
             fee_asset: asset(),
             timestamp: at,
         },
@@ -701,9 +864,8 @@ fn a_fill_report_round_trips_with_and_without_its_parent() {
     assert_eq!(back.parent, None);
     assert_eq!(back.ticker, ticker());
     assert_eq!(back.side, OrderSide::Buy);
-    assert_eq!(back.fill.price, 101.5);
-    assert_eq!(back.fill.quantity, 0.25);
-    assert_eq!(back.fill.fee, 0.025375);
+    assert_eq!(back.fill, own.fill);
+    assert_eq!(back.fill.notional(), d("25.375"));
     assert_eq!(back.fill.fee_asset, asset());
     assert_eq!(back.fill.timestamp, at);
     let back = decoded[1].report().expect("a record this build wrote");

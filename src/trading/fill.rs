@@ -6,19 +6,21 @@ use serde::{Deserialize, Serialize};
 
 use neurotrader_market_data::{AssetId, TickerId};
 
+use crate::decimal::Decimal;
 use crate::trading::order::OrderId;
 use crate::trading::order_side::OrderSide;
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// One execution: a price, a quantity and the fee it cost, all exact as the broker settled them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Fill {
     /// Price at which this portion of the order was executed.
-    pub price: f64,
+    pub price: Decimal,
 
     /// Quantity executed (base asset).
-    pub quantity: f64,
+    pub quantity: Decimal,
 
     /// Fee paid for this fill (in fee_asset).
-    pub fee: f64,
+    pub fee: Decimal,
 
     /// Asset in which the fee is denominated (UUID).
     pub fee_asset: AssetId,
@@ -29,7 +31,7 @@ pub struct Fill {
 
 impl Fill {
     /// What this fill moved in the quote asset, before the fee: the notional value of the trade.
-    pub fn notional(&self) -> f64 {
+    pub fn notional(&self) -> Decimal {
         self.price * self.quantity
     }
 }

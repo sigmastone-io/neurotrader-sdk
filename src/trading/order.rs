@@ -15,6 +15,7 @@ mod oco_id {
     use id_type::id_type;
     id_type!(OcoGroupId);
 }
+use crate::decimal::Decimal;
 use crate::trading::fill::Fill;
 use crate::trading::order_side::OrderSide;
 use crate::trading::order_status::OrderStatus;
@@ -57,8 +58,9 @@ pub struct Order {
     /// Type of the order, e.g., Market, Limit, Stop, etc.
     order_type: OrderType,
 
-    /// The quantity of the asset to be traded.
-    quantity: f64,
+    /// The quantity of the asset to be traded, exact. Where the instrument has a step it must be a multiple of it by the time the
+    /// broker works the order: the broker floors a quantity to the step and records what it floored to.
+    quantity: Decimal,
 
     /// Status of the order, e.g., New, Filled, Canceled, etc.
     status: OrderStatus,
@@ -108,13 +110,13 @@ fn spot_leverage() -> f64 {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
 pub struct FillTotals {
     /// How much of the requested quantity has traded.
-    pub quantity: f64,
+    pub quantity: Decimal,
 
     /// What that traded for, before fees.
-    pub notional: f64,
+    pub notional: Decimal,
 
     /// Everything the order has paid in fees.
-    pub fees: f64,
+    pub fees: Decimal,
 }
 
 impl Order {
@@ -151,7 +153,7 @@ impl Order {
         &self.order_type
     }
 
-    pub fn quantity(&self) -> f64 {
+    pub fn quantity(&self) -> Decimal {
         self.quantity
     }
 
@@ -184,18 +186,19 @@ impl Order {
     /// The same order, as a venue will accept it: its quantity on the venue's step and its prices on
     /// the venue's tick grid.
     ///
-    /// A strategy sizes an order as a plain number without seeing a step size, and a venue refuses
-    /// anything off its grid rather than rounding it. The broker adapter therefore quantises before it
-    /// submits, and **what it submitted is what the engine records**: the journal, the fills and the
-    /// `open_orders` an algorithm is shown all carry the quantised values, or the engine's ledger and
-    /// the venue's would disagree from the first fill. This is how the adapter writes those values
-    /// back onto the order it was asked to place, keeping its identity and everything else about it.
+    /// A venue refuses anything off its grid rather than rounding it. The broker therefore quantises
+    /// before it works an order, and **what it worked is what the engine records**: the journal, the
+    /// fills and the `open_orders` an algorithm is shown all carry the quantised values, or the
+    /// engine's ledger and the venue's would disagree from the first fill. This is how the broker
+    /// writes those values back onto the order it was asked to place, keeping its identity and
+    /// everything else about it.
     ///
-    /// The quantisation rule is the adapter's and is not repeated here: a quantity is floored to the
+    /// The quantisation rule is the broker's and is not repeated here: a quantity is floored to the
     /// step, a price off the grid is refused rather than moved, so a `Limit` or stop arrives with the
-    /// prices it had and only the quantity changed. The simulator never calls this; it accepts
-    /// arbitrary numbers, which is one of the ways a backtest and a live run can differ.
-    pub fn quantised(mut self, quantity: f64, order_type: OrderType) -> Self {
+    /// prices it had and only the quantity changed. An algorithm that sizes with the rules of its
+    /// instrument ([`InstrumentRules`](crate::trading::InstrumentRules)) sends what the broker
+    /// records.
+    pub fn quantised(mut self, quantity: Decimal, order_type: OrderType) -> Self {
         self.quantity = quantity;
         self.order_type = order_type;
         self.updated_at = Utc::now();
@@ -220,7 +223,7 @@ impl Order {
     /// fills today, but nothing here assumes it.
     pub fn fill(&mut self, fill: Fill) {
         self.fills.push(fill);
-        self.status = if self.filled_quantity() + f64::EPSILON >= self.quantity {
+        self.status = if self.filled_quantity() >= self.quantity {
             OrderStatus::Filled
         } else {
             OrderStatus::PartiallyFilled
@@ -255,7 +258,7 @@ impl Order {
     /// The companion of [`filled_quantity`](Self::filled_quantity):
     /// [`average_fill_price`](Self::average_fill_price) is one divided by the other, and the pair
     /// is what an order's executions reduce to for anyone who does not need the fills themselves.
-    pub fn filled_notional(&self) -> f64 {
+    pub fn filled_notional(&self) -> Decimal {
         match &self.totals {
             Some(totals) => totals.notional,
             None => self.fills.iter().map(Fill::notional).sum(),
@@ -263,7 +266,7 @@ impl Order {
     }
 
     /// How much of the requested quantity has actually traded.
-    pub fn filled_quantity(&self) -> f64 {
+    pub fn filled_quantity(&self) -> Decimal {
         match &self.totals {
             Some(totals) => totals.quantity,
             None => self.fills.iter().map(|fill| fill.quantity).sum(),
@@ -271,22 +274,26 @@ impl Order {
     }
 
     /// The quantity still to trade.
-    pub fn remaining_quantity(&self) -> f64 {
-        (self.quantity - self.filled_quantity()).max(0.0)
+    pub fn remaining_quantity(&self) -> Decimal {
+        (self.quantity - self.filled_quantity()).max(Decimal::ZERO)
     }
 
     /// Quantity-weighted average price of everything that traded, or `None` if nothing did.
+    ///
+    /// An `f64`, because an average is a statistic: it is the result of a division and lies on no
+    /// tick. The exact figures are [`filled_notional`](Self::filled_notional) and
+    /// [`filled_quantity`](Self::filled_quantity).
     pub fn average_fill_price(&self) -> Option<f64> {
         let quantity = self.filled_quantity();
-        if quantity <= 0.0 {
+        if !quantity.is_positive() {
             return None;
         }
-        Some(self.filled_notional() / quantity)
+        Some(self.filled_notional().to_f64() / quantity.to_f64())
     }
 
     /// Everything this order paid in fees. Denominated in the fee asset of its fills, which the
     /// simulator always quotes in one currency per order.
-    pub fn total_fees(&self) -> f64 {
+    pub fn total_fees(&self) -> Decimal {
         match &self.totals {
             Some(totals) => totals.fees,
             None => self.fills.iter().map(|fill| fill.fee).sum(),
@@ -354,7 +361,7 @@ impl Order {
         new_order
     }
 
-    pub fn limit(&mut self, price: f64) -> Self {
+    pub fn limit(&mut self, price: Decimal) -> Self {
         let new_id = OrderId::new();
         let now = Utc::now();
         let limit_order = Self {
@@ -380,39 +387,39 @@ impl Order {
     }
 
     // Create different types of orders
-    pub fn new_market_order(ticker: TickerId, side: OrderSide, quantity: f64, time_in_force: TimeInForce) -> Self {
+    pub fn new_market_order(ticker: TickerId, side: OrderSide, quantity: Decimal, time_in_force: TimeInForce) -> Self {
         Self::new_order(ticker, side, OrderType::Market, quantity, time_in_force)
     }
 
-    pub fn new_limit_order(ticker: TickerId, side: OrderSide, quantity: f64, price: f64, time_in_force: TimeInForce) -> Self {
+    pub fn new_limit_order(ticker: TickerId, side: OrderSide, quantity: Decimal, price: Decimal, time_in_force: TimeInForce) -> Self {
         Self::new_order(ticker, side, OrderType::Limit { price }, quantity, time_in_force)
     }
 
-    pub fn new_stop_market_order(ticker: TickerId, side: OrderSide, quantity: f64, stop_price: f64, time_in_force: TimeInForce) -> Self {
+    pub fn new_stop_market_order(ticker: TickerId, side: OrderSide, quantity: Decimal, stop_price: Decimal, time_in_force: TimeInForce) -> Self {
         Self::new_order(ticker, side, OrderType::StopMarket { stop_price }, quantity, time_in_force)
     }
 
     pub fn new_stop_limit_order(
         ticker: TickerId,
         side: OrderSide,
-        quantity: f64,
-        stop_price: f64,
-        limit_price: f64,
+        quantity: Decimal,
+        stop_price: Decimal,
+        limit_price: Decimal,
         time_in_force: TimeInForce,
     ) -> Self {
         Self::new_order(ticker, side, OrderType::StopLimit { stop_price, limit_price }, quantity, time_in_force)
     }
 
-    pub fn new_take_profit_order(ticker: TickerId, side: OrderSide, quantity: f64, trigger_price: f64, time_in_force: TimeInForce) -> Self {
+    pub fn new_take_profit_order(ticker: TickerId, side: OrderSide, quantity: Decimal, trigger_price: Decimal, time_in_force: TimeInForce) -> Self {
         Self::new_order(ticker, side, OrderType::TakeProfit { trigger_price }, quantity, time_in_force)
     }
 
-    pub fn new_stop_loss_order(ticker: TickerId, side: OrderSide, quantity: f64, trigger_price: f64, time_in_force: TimeInForce) -> Self {
+    pub fn new_stop_loss_order(ticker: TickerId, side: OrderSide, quantity: Decimal, trigger_price: Decimal, time_in_force: TimeInForce) -> Self {
         Self::new_order(ticker, side, OrderType::StopLoss { trigger_price }, quantity, time_in_force)
     }
 
     /// A fresh top-level order: no parent, no dependents, nothing filled yet.
-    fn new_order(ticker: TickerId, side: OrderSide, order_type: OrderType, quantity: f64, time_in_force: TimeInForce) -> Self {
+    fn new_order(ticker: TickerId, side: OrderSide, order_type: OrderType, quantity: Decimal, time_in_force: TimeInForce) -> Self {
         let now = Utc::now();
         Self {
             id: OrderId::new(),
@@ -459,7 +466,7 @@ impl Order {
         ticker: TickerId,
         side: OrderSide,
         order_type: OrderType,
-        quantity: f64,
+        quantity: Decimal,
         status: OrderStatus,
         time_in_force: TimeInForce,
         created_at: DateTime<Utc>,
@@ -489,21 +496,63 @@ impl Order {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
+    use neurotrader_market_data::AssetId;
+
     use super::*;
+
+    fn d(text: &str) -> Decimal {
+        text.parse().unwrap()
+    }
 
     /// Quantising writes the venue's values back onto the same order: identity, side, time in force
     /// and the fills already recorded stay, and the status still follows the quantity it now has.
     #[test]
     fn quantising_keeps_the_order_and_changes_only_what_the_venue_accepts() {
-        let requested = Order::new_limit_order(TickerId::new(), OrderSide::Buy, 0.123456789, 50_000.0, TimeInForce::GoodTillCanceled);
+        let requested = Order::new_limit_order(
+            TickerId::new(),
+            OrderSide::Buy,
+            d("0.123456789"),
+            d("50000"),
+            TimeInForce::GoodTillCanceled,
+        );
         let id = *requested.id();
-        let quantised = requested.quantised(0.12345, OrderType::Limit { price: 50_000.0 });
+        let quantised = requested.quantised(d("0.12345"), OrderType::Limit { price: d("50000") });
 
         assert_eq!(quantised.id(), &id, "the same order, not a new one");
-        assert_eq!(quantised.quantity(), 0.12345);
-        assert_eq!(quantised.order_type(), &OrderType::Limit { price: 50_000.0 });
+        assert_eq!(quantised.quantity(), d("0.12345"));
+        assert_eq!(quantised.order_type(), &OrderType::Limit { price: d("50000") });
         assert_eq!(quantised.side(), &OrderSide::Buy);
         assert_eq!(quantised.status(), &OrderStatus::Pending);
-        assert_eq!(quantised.remaining_quantity(), 0.12345, "what is left to trade is the quantised quantity");
+        assert_eq!(
+            quantised.remaining_quantity(),
+            d("0.12345"),
+            "what is left to trade is the quantised quantity"
+        );
+    }
+
+    /// Three executions of 0.1 fill an order of 0.3 exactly. In `f64` they add up to 0.30000000000000004, and the tolerance this check
+    /// used to carry was there to hide that.
+    #[test]
+    fn an_order_is_filled_when_its_executions_add_up_to_its_quantity_exactly() {
+        let mut order = Order::new_market_order(TickerId::new(), OrderSide::Buy, d("0.3"), TimeInForce::GoodTillCanceled);
+        let fill = Fill {
+            price: d("50600.00"),
+            quantity: d("0.1"),
+            fee: d("0.0001"),
+            fee_asset: AssetId::new(),
+            timestamp: Utc::now(),
+        };
+        order.fill(fill.clone());
+        order.fill(fill.clone());
+        assert_eq!(order.status(), &OrderStatus::PartiallyFilled);
+        assert_eq!(order.remaining_quantity(), d("0.1"));
+        order.fill(fill);
+        assert_eq!(order.status(), &OrderStatus::Filled);
+        assert_eq!(order.filled_quantity(), d("0.3"));
+        assert_eq!(order.filled_notional(), d("15180"));
+        assert_eq!(order.total_fees(), d("0.0003"));
+        assert_eq!(order.remaining_quantity(), Decimal::ZERO);
+        assert_eq!(order.average_fill_price(), Some(50_600.0));
     }
 }

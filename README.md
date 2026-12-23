@@ -17,7 +17,8 @@ use neurotrader_sdk::prelude::*;
 | `quant::algorithm` | `Adapter` (the trait), `Definition`, `AlgorithmId`, `Category`, `AlgorithmError` |
 | `quant::indicators` | The declaration format, the indicators themselves, and `IndicatorSet` |
 | `quant` | `OHLC`, `Timestamp`, `Interval`, `Bucketing`, `Schedule`/`Period` |
-| `trading` | `Action`, `Order`, `Holding`, `Fill`, and the order enums |
+| `trading` | `Action`, `Order`, `Holding`, `Fill`, the order enums, and `InstrumentRules` |
+| `decimal` | `Decimal`, the exact number every price, quantity and balance is |
 | `determinism` | `Prng`, the generator a seeded algorithm draws from |
 | `algorithm_instance` | `AlgorithmInstanceId`, the identity the host stamps on every action |
 | `logging::targets` | `ALGORITHM`, the one target an algorithm logs under |
@@ -103,6 +104,40 @@ before you trade on it.
 values with each step. `setup` and `step` read them in the same way. The engine can then warm the algorithm up before a
 live run without asking it for a decision, and a plugin written in another language needs no indicator library. The
 binary frames such a plugin reads and writes are recorded with their values in [`frames/`](frames).
+
+## Exact amounts and the rules of an instrument
+
+A price, a quantity, a balance and a fee are a `Decimal`: the number as the venue wrote it, with no binary
+rounding. A statistic stays an `f64`: a volume, an indicator, an average. A candle offers each price in both
+forms, `close()` to decide from and `close_f64()` to compute with.
+
+```rust
+let level: Decimal = "50600.01".parse()?;      // exact
+let from_a_calculation = Decimal::from_f64(0.1 + 0.2);   // Some(0.30000000000000004), the number the f64 prints as
+let back: f64 = level.to_f64();                 // the nearest f64
+```
+
+A venue accepts a price only on its tick and a quantity only on its step, and refuses an order under its
+minimums. The host supplies these rules per ticker through `Adapter::rules` before `setup`, and the broker
+holds every order to them, in a backtest as at the venue. An algorithm that keeps them sends what the broker
+accepts:
+
+```rust
+fn rules(&mut self, rules: &HashMap<TickerId, InstrumentRules>) {
+    self.rules = rules.clone();
+}
+
+// In `step`: sell everything the venue lets an order sell, and put a computed stop on the tick.
+let rules = &self.rules[&ticker];
+if let Ok(Some(quantity)) = rules.sellable(holding.free(), candle.close()) {
+    let stop = rules.price(candle.close_f64() * 0.98, Rounding::Down)?;
+    // ...
+}
+```
+
+`sellable` floors the balance to the step and answers `None` where what is left is under a minimum, which is
+the case of a remainder too small to sell. An instrument whose venue published no rule answers an operation
+that needs one with an error, and assumes nothing.
 
 ## Instrument slots
 
@@ -232,7 +267,13 @@ impl Adapter for Crossover {
         Ok(())
     }
 
-    fn step(&mut self, _holdings: &HashMap<AssetId, Holding>, _open_orders: &[Order], _market: &HashMap<TickerId, OHLC>) -> Vec<Action> {
+    fn step(
+        &mut self,
+        _holdings: &HashMap<AssetId, Holding>,
+        _open_orders: &[Order],
+        _market: &HashMap<TickerId, OHLC>,
+        _account: &AccountView,
+    ) -> Vec<Action> {
         let (Some(ticker), Some(fast), Some(slow)) = (self.ticker, self.fast, self.slow) else {
             return vec![];
         };
@@ -255,7 +296,7 @@ impl Adapter for Crossover {
         vec![Action::SubmitOrder {
             // The host stamps the real instance id on every action it is handed.
             initiator: AlgorithmInstanceId::default(),
-            order: Order::new_market_order(ticker, OrderSide::Buy, 1.0, TimeInForce::GoodTillCanceled),
+            order: Order::new_market_order(ticker, OrderSide::Buy, Decimal::ONE, TimeInForce::GoodTillCanceled),
         }]
     }
 

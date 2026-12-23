@@ -56,7 +56,7 @@ impl Indicator<f64> for RSI {
     }
 
     fn update(&mut self, data: &OHLC, _: &()) -> f64 {
-        let close = data.close();
+        let close = data.close_f64();
         let Some(previous) = self.previous_close.replace(close) else {
             // The first candle is a level, not a change. There is nothing to measure yet.
             return f64::NAN;

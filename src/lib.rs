@@ -30,6 +30,19 @@
 //! which the provided `initialize` builds and the provided `run` feeds. Warm-up belongs to the
 //! indicator: a value is `NaN` until its window is full, never `0.0`.
 //!
+//! # Amounts are exact
+//!
+//! A price, a quantity, a balance and a fee are a [`Decimal`](decimal::Decimal): the number as the venue wrote it, with no binary
+//! rounding. What an algorithm decides from and what it sends crosses the boundary in that form, so the order it sizes is the order
+//! the broker works. What is a statistic stays an `f64`: a volume, an indicator, an average. A candle offers each of its prices in both
+//! forms ([`close`](quant::OHLC::close) and [`close_f64`](quant::OHLC::close_f64)), since an algorithm decides from the one and
+//! computes with the other.
+//!
+//! The rules of an instrument ([`InstrumentRules`](trading::InstrumentRules)) are the tick of its prices, the step of its quantities
+//! and the minimums of an order. The host supplies them through [`Adapter::rules`](quant::algorithm::Adapter::rules) before `setup`,
+//! and they put a computed figure on the venue's grid: [`sellable`](trading::InstrumentRules::sellable) is the balance an order can
+//! sell, [`price`](trading::InstrumentRules::price) a level on the tick. The broker holds every order to the same rules.
+//!
 //! # Determinism is half the author's
 //!
 //! The engine promises that everything it controls is a function of the data and one `u64`. It
@@ -47,6 +60,7 @@
 pub mod abi;
 pub mod algorithm_instance;
 pub mod analysis;
+pub mod decimal;
 pub mod determinism;
 pub mod logging;
 pub mod quant;
@@ -61,13 +75,15 @@ pub use tracing;
 /// What nearly every algorithm imports.
 pub mod prelude {
     pub use crate::algorithm_instance::AlgorithmInstanceId;
+    pub use crate::decimal::{Decimal, Rounding};
     pub use crate::determinism::Prng;
     pub use crate::logging::targets;
     pub use crate::quant::algorithm::{Adapter, AlgorithmError, AlgorithmId, Category, Definition, Requirement, Role, Slot, Slots};
     pub use crate::quant::indicators::{CURRENT_VERSION, Handle, IndicatorSet};
     pub use crate::quant::{Interval, OHLC, Period, Schedule, Timestamp};
     pub use crate::trading::{
-        AccountView, Action, Holding, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType, Settlement, TimeInForce,
+        AccountView, Action, Holding, InstrumentRules, Liability, MarginTerms, OcoGroupId, Order, OrderId, OrderSide, OrderStatus, OrderType,
+        Settlement, TimeInForce,
     };
     pub use neurotrader_market_data::{AssetId, AssetType, Ticker, TickerId};
 }

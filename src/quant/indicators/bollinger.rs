@@ -67,7 +67,7 @@ impl Indicator<Bands> for BollingerBands {
     /// by tens — which is why a variance that comes out negative is clamped rather than square-rooted:
     /// it means the cancellation went past zero, not that the window was volatile.
     fn update(&mut self, data: &OHLC, _: &()) -> Bands {
-        let close = data.close();
+        let close = data.close_f64();
         self.values.push_back(close);
         self.sum += close;
         self.sum_of_squares += close * close;

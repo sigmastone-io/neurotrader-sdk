@@ -43,8 +43,8 @@ impl Indicator<f64> for SMA {
     /// is the same rule the data store follows — a value we do not have is `NaN`, never a
     /// plausible-looking stand-in.
     fn update(&mut self, data: &OHLC, _: &()) -> f64 {
-        self.values.push_back(data.close());
-        self.sum += data.close();
+        self.values.push_back(data.close_f64());
+        self.sum += data.close_f64();
 
         if self.values.len() > self.period {
             let removed = self.values.pop_front().unwrap();

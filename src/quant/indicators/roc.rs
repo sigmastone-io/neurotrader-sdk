@@ -47,7 +47,7 @@ impl Indicator<f64> for ROC {
     }
 
     fn update(&mut self, data: &OHLC, _: &()) -> f64 {
-        self.closes.push_back(data.close());
+        self.closes.push_back(data.close_f64());
         if self.closes.len() > self.period + 1 {
             self.closes.pop_front();
         }
@@ -62,7 +62,7 @@ impl Indicator<f64> for ROC {
         if past == 0.0 {
             return f64::NAN;
         }
-        100.0 * (data.close() - past) / past
+        100.0 * (data.close_f64() - past) / past
     }
 
     fn new(config: Self::Config) -> Self

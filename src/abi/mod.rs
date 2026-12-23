@@ -12,7 +12,7 @@
 //!
 //! [`Method::Step`] runs once per candle per instance, which in a backtest is millions of times, and
 //! everything it carries is a number. It crosses as the fixed [`record`] layouts with no
-//! serialization at all.
+//! serialization at all. An amount in them is exact ([`NtDecimal`]), and a statistic is an `f64`.
 //!
 //! Every other method runs once per run or once per instance, and carries something a fixed layout
 //! cannot describe — an author's parameter object, a saved state whose shape is the algorithm's own
@@ -57,7 +57,7 @@ pub mod tool;
 pub use frame::{FillsHeader, StepReplyHeader, StepRequestHeader};
 pub use manifest::Manifest;
 pub use method::Method;
-pub use record::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtFill, NtHolding, NtLiability, NtOrderView};
+pub use record::{AbiError, MAX_LEVERAGE_LEVELS, NtAccount, NtAction, NtCandle, NtDecimal, NtFill, NtHolding, NtLiability, NtOrderView};
 pub use setup::SetupRequest;
 pub use status::Status;
 
@@ -76,20 +76,12 @@ pub use status::Status;
 /// ticker would misread exactly the runs the change exists for, which is what makes this a bump
 /// rather than a note.
 ///
-/// Margin arrived after version 2 with no bump, additively: [`NtOrderView`] and [`NtAction`] carry
-/// the order's leverage in a word their `reserved` tails already held (a zero there reads as the
-/// spot level), and the `Step` request grew an [`NtAccount`] record and an [`NtLiability`] array
-/// **after** the arrays a version-2 plugin reads, with the liability count in the header word that
-/// was padding. A plugin built before margin therefore decodes the request it always did, ignores
-/// the tail it does not know about, and places spot orders — limited, not misread — while one built
-/// after it reads a request from an older host as a spot account with no record behind it.
-///
-/// Stock accounts arrived after margin, also with no bump. [`NtAccount`]'s padding byte became the
-/// flag that the account's cash is split by settlement, and its two `reserved` words the settled and
-/// unsettled figures, so an older host's zeros read as cash that settles at once. The `Day`
-/// time-in-force took the next free tag: a plugin built before it never places a `Day` order, and
-/// a plugin is only shown its own orders, so it never meets the tag either.
-///
-/// Indicators computed by the host arrived the same way. An algorithm asks for them in its `Definition`, and only one that does is sent the
-/// other payload of `Setup` and the values behind the liabilities of a `Step`.
-pub const ABI_VERSION: u32 = 2;
+/// Version 3 changed every record: an amount crosses as an exact [`NtDecimal`] where it was an `f64`,
+/// and a candle carries each price in both forms. A plugin built against version 2 would read the
+/// first sixteen bytes of a balance as two numbers, so nothing of it is kept: the account record is
+/// always in a `Step` request, `Setup` always carries the object that holds the tickers, the rules of
+/// their instruments and the series, and a host refuses a library of another version. What version 2
+/// had gained without a bump is simply part of this one: leverage on an order, the account record
+/// and the liabilities, cash split by settlement, the `Day` time in force, the fills of
+/// [`Method::Fills`], and the indicators a host computes.
+pub const ABI_VERSION: u32 = 3;

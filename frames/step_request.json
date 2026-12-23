@@ -1,14 +1,14 @@
 {
   "account": {
-    "assets": 30000.0,
-    "equity": 10000.0,
+    "assets": "30000.00",
+    "equity": "10000.00",
     "has_settlement": 1,
     "leverage_levels": [
       2.0,
       3.0,
       5.0
     ],
-    "liabilities": 20000.0,
+    "liabilities": "20000.00",
     "liquidated": 0,
     "liquidation_level": 1.125,
     "margin_account": 1,
@@ -16,17 +16,21 @@
     "margin_call_level": 1.25,
     "margin_level": 1.5,
     "normal_level": 1.75,
-    "settled_cash": 2500.0,
-    "unsettled_cash": 750.0
+    "settled_cash": "2500.00",
+    "unsettled_cash": "750.00"
   },
   "candles": [
     {
-      "close": 100.75,
+      "close": "100.75",
+      "close_f64": 100.75,
       "close_time_us": 1700000059999999,
-      "high": 101.25,
-      "low": 99.75,
+      "high": "101.25",
+      "high_f64": 101.25,
+      "low": "99.75",
+      "low_f64": 99.75,
       "number_of_trades": 42,
-      "open": 100.5,
+      "open": "100.50",
+      "open_f64": 100.5,
       "open_time_us": 1700000000000000,
       "quote_asset_volume": 1259.375,
       "taker_buy_base_asset_volume": 6.25,
@@ -35,12 +39,16 @@
       "volume": 12.5
     },
     {
-      "close": 100.75,
+      "close": "100.75",
+      "close_f64": 100.75,
       "close_time_us": 1700000059999999,
-      "high": 101.25,
-      "low": 99.75,
+      "high": "101.25",
+      "high_f64": 101.25,
+      "low": "99.75",
+      "low_f64": 99.75,
       "number_of_trades": 7,
-      "open": 100.5,
+      "open": "100.50",
+      "open_f64": 100.5,
       "open_time_us": 1700000000000000,
       "quote_asset_volume": 1259.375,
       "taker_buy_base_asset_volume": 6.25,
@@ -52,13 +60,13 @@
   "holdings": [
     {
       "asset": "10000000-0000-4000-8000-00000000000a",
-      "free": 1000.5,
-      "frozen": 24.25
+      "free": "1000.50000000",
+      "frozen": "24.25"
     },
     {
       "asset": "10000000-0000-4000-8000-00000000000b",
-      "free": 0.125,
-      "frozen": 0.0
+      "free": "1234567890.123456789012345678",
+      "frozen": "0"
     }
   ],
   "indicators": [
@@ -69,29 +77,29 @@
   "liabilities": [
     {
       "asset": "10000000-0000-4000-8000-00000000000a",
-      "borrowed": 19990.0,
-      "interest": 10.0
+      "borrowed": "19990.00",
+      "interest": "10.00"
     }
   ],
   "orders": [
     {
       "created_us": 1700000000000001,
-      "fees": 0.0625,
-      "filled_notional": 49.125,
-      "filled_quantity": 0.5,
+      "fees": "0.0625",
+      "filled_notional": "49.12500",
+      "filled_quantity": "0.500",
       "id": "10000000-0000-4000-8000-000000000014",
       "leverage": 3.0,
-      "limit_price": 98.25,
+      "limit_price": "98.25",
       "oco_group": "10000000-0000-4000-8000-000000000016",
       "order_type": 3,
       "parent": "10000000-0000-4000-8000-000000000015",
-      "quantity": 2.0,
+      "quantity": "2.000",
       "side": 1,
       "status": 3,
       "ticker": "10000000-0000-4000-8000-000000000001",
       "tif_expiry_us": 1700086400000000,
       "time_in_force": 3,
-      "trigger_price": 98.5,
+      "trigger_price": "98.50",
       "updated_us": 1700000000000002
     }
   ]
