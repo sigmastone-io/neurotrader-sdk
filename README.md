@@ -1,6 +1,17 @@
 # neurotrader-sdk
 
-Everything needed to write a NeuroTrader trading algorithm, and nothing else.
+This crate is the Rust SDK for Neurotrader algorithms. Neurotrader is a desktop application that
+tests trading algorithms on historical market data and runs them on a live market. An algorithm
+that does not come with the application is added to it as a plugin, which is a library that
+Neurotrader loads. The SDK holds everything that such a plugin is written against, and nothing
+else: the trait that an algorithm implements, the types of a candle, an order and an account, the
+indicators, and the binary boundary between the plugin and the application.
+
+The crate is for authors of algorithms. If you want to write an algorithm in Rust, start from
+[neurotrader-plugin-skeleton](https://github.com/sigmastone-io/neurotrader-plugin-skeleton), which
+is a complete plugin project that depends on this crate, and use this page as the reference. The
+part of Neurotrader that loads a plugin and runs it is called the engine, or the host, on this
+page. The engine is a separate program, and its source is not in this repository.
 
 An algorithm implements `quant::algorithm::Adapter`. The engine hands it candles and the state of
 its account; it hands back `trading::Action`s. It never simulates a fill, never decides a fee, and
@@ -337,6 +348,49 @@ cargo test
 
 Rust 2024 edition; a toolchain of 1.85 or newer. The two git dependencies, `neurotrader-market-data`
 and `id-type`, are public and fetched over HTTPS.
+
+## Related repositories
+
+The SDK is one of several repositories for authors of Neurotrader algorithms. The table shows what
+each of them holds.
+
+| Repository | Contents |
+|---|---|
+| [neurotrader-plugin-skeleton](https://github.com/sigmastone-io/neurotrader-plugin-skeleton) | A complete plugin project in Rust that uses this crate. Copy it to start an algorithm of your own. |
+| [neurotrader-sdk-python](https://github.com/sigmastone-io/neurotrader-sdk-python) | The SDK for algorithms in Python, as the package `neurotrader`. |
+| [neurotrader-sdk-cpp](https://github.com/sigmastone-io/neurotrader-sdk-cpp) | The SDK for algorithms in C++. |
+| [neurotrader-plugin-skeleton-cpp](https://github.com/sigmastone-io/neurotrader-plugin-skeleton-cpp) | A complete plugin project in C++. |
+| [neurotrader-market-data](https://github.com/sigmastone-io/neurotrader-market-data) | The catalogue of assets, venues and tickers. This crate takes the types `Ticker` and `Asset` from it. |
+| [id-type](https://github.com/sigmastone-io/id-type) | The macro behind the identifier types of this crate. |
+
+The Python and C++ SDKs read and write the same binary records as this crate. The folder
+[`frames/`](frames) holds one recorded payload of each kind, and all three SDKs are tested against
+those files.
+
+## Documentation and help
+
+The documentation of Neurotrader is at <https://docs.neurotrader.sigmastone.io>. Three of its pages
+are written for plugin authors. The tutorial
+[First plugin](https://docs.neurotrader.sigmastone.io/tutorials/first-plugin/) takes you from the
+skeleton to an algorithm that runs in a simulation.
+[Plugin authoring](https://docs.neurotrader.sigmastone.io/developer/plugin-authoring/) describes
+every part of a plugin, from parameters and indicators to tests and the build. The page
+[Plugin SDK](https://docs.neurotrader.sigmastone.io/developer/plugin-sdk/) maps this crate module
+by module. The API documentation of the crate itself is built from its sources with
+`cargo doc --no-deps --open`.
+
+If you find a defect in the SDK or a gap in this documentation, open an issue at
+<https://github.com/sigmastone-io/neurotrader-sdk/issues>. Say which commit of the SDK you built
+against and what you expected to happen. A question about the application itself goes to
+support@sigmastone.io. Do not report a security problem in an issue, because an issue is public.
+[SECURITY.md](SECURITY.md) describes how to report one in private.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to propose a change, which rules a change follows and
+what belongs in the SDK. At present we take proposals as issues, and we do not yet merge pull
+requests from outside Sigmastone. Everyone who takes part is expected to follow the
+[code of conduct](CODE_OF_CONDUCT.md).
 
 ## Licence
 
