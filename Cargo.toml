@@ -5,7 +5,7 @@
 edition = "2024"
 name = "neurotrader-sdk"
 version = "0.1.0"
-description = "The plugin SDK for NeuroTrader algorithms."
+description = "The plugin SDK for Neurotrader algorithms."
 license = "MPL-2.0"
 repository = "https://github.com/sigmastone-io/neurotrader-sdk"
 

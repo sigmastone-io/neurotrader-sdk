@@ -289,7 +289,7 @@ impl IndicatorSet {
     ///
     /// Ambiguity is `None` rather than the first match: a handle that silently picked one of several
     /// series would have a strategy reading a value it did not ask for, which is the failure mode this
-    /// whole seam exists to prevent.
+    /// whole lookup exists to prevent.
     fn only(&self, name: &str, wanted: impl Fn(&Series) -> bool) -> Option<Handle> {
         let mut found = self.by_name.get(name)?.iter().filter(|index| wanted(&self.series[**index]));
         let first = *found.next()?;
