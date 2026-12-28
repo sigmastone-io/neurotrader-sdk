@@ -349,6 +349,56 @@ cargo test
 Rust 2024 edition; a toolchain of 1.85 or newer. The two git dependencies, `neurotrader-market-data`
 and `id-type`, are public and fetched over HTTPS.
 
+## Versions
+
+A release of the SDK has the version of the release of Neurotrader that it is made for. The SDK
+0.1.0-beta.6 is made for Neurotrader 0.1.0-beta.6. Each release is a tag of this repository, and a
+plugin names the tag in its `Cargo.toml`:
+
+```toml
+[dependencies.neurotrader-sdk]
+git = "https://github.com/sigmastone-io/neurotrader-sdk.git"
+tag = "v0.1.0-beta.6"
+```
+
+**Build a plugin with the SDK that is made for the Neurotrader that runs it.** A plugin carries the
+version of its SDK, and Neurotrader reads that version when it loads the plugin. It refuses a
+plugin whose SDK was made for another release and names both versions. When you move to another
+release of Neurotrader, change the tag, build the plugin again and add the new file to Neurotrader.
+
+Neurotrader is this strict because a plugin contains the code of the SDK, the indicators included.
+Suppose that a release corrects an indicator. A plugin that was built before it would still compute
+the old values, and nothing in a run would show it.
+
+The SDK may be released again before the next release of Neurotrader, for example to correct an
+error message or a page of the documentation. The version then gets one more number, as in
+0.1.0-beta.6.1, and Neurotrader 0.1.0-beta.6 loads plugins that were built with either release.
+Such a release never changes the value of an indicator, the result of a calculation or the plugin
+interface. A change of that kind waits for the next release of Neurotrader.
+
+### The version of the plugin interface
+
+The plugin interface has a version of its own, `abi::ABI_VERSION`, which is 3 in this release. It
+covers the functions that a plugin exports, the layout of the manifest and the layout of every
+record that crosses the boundary. Neurotrader reads this number first and loads a plugin only if
+the number is its own. The number follows these rules:
+
+- It goes up with every change that would make Neurotrader or a plugin misread the other. Examples
+  are a function that is added or removed, a record that changes its layout, and a promise to a
+  plugin that no longer holds.
+- It stays the same when something is added that an older plugin does not notice, such as an
+  optional field of the manifest.
+- A new number is a breaking change. It is made only together with a release of Neurotrader, and
+  the changelog says so under "Breaking".
+- Between two beta releases it goes up only if there is no other way.
+
+### What may change before version 1.0
+
+Until version 1.0, every release of Neurotrader may change the SDK, and each plugin has to be built
+again for it. [CHANGELOG.md](CHANGELOG.md) lists what changed in each release. The changes that can
+stop your code from compiling, or change what it does, are under the heading "Breaking".
+Compatibility between releases begins with version 1.0.
+
 ## Related repositories
 
 The SDK is one of several repositories for authors of Neurotrader algorithms. The table shows what
@@ -380,7 +430,7 @@ by module. The API documentation of the crate itself is built from its sources w
 `cargo doc --no-deps --open`.
 
 If you find a defect in the SDK or a gap in this documentation, open an issue at
-<https://github.com/sigmastone-io/neurotrader-sdk/issues>. Say which commit of the SDK you built
+<https://github.com/sigmastone-io/neurotrader-sdk/issues>. Say which release of the SDK you built
 against and what you expected to happen. A question about the application itself goes to
 support@sigmastone.io. Do not report a security problem in an issue, because an issue is public.
 [SECURITY.md](SECURITY.md) describes how to report one in private.

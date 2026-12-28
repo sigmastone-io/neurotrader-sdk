@@ -4,7 +4,9 @@
 [package]
 edition = "2024"
 name = "neurotrader-sdk"
-version = "0.1.0"
+# The version of the release of Neurotrader that this SDK is made for (README, "Versions"). A plugin states it in its manifest, and
+# Neurotrader refuses one that was built for another release. CHANGELOG.md has an entry for it, and the tag of a release is `v` and this text.
+version = "0.1.0-beta.6"
 description = "The plugin SDK for Neurotrader algorithms."
 license = "MPL-2.0"
 repository = "https://github.com/sigmastone-io/neurotrader-sdk"

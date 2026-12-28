@@ -81,6 +81,17 @@ tested against copies of these files, so a change to a record changes all three 
 `frames/rules.json` is written by a script, which is run as `python frames/rules.py`. A change to
 an operation of `InstrumentRules` starts in that script.
 
+## Versions and the changelog
+
+The README describes what a version of the SDK means, in the section
+[Versions](README.md#versions). The version is in `Cargo.toml`. The first change after a release
+raises it to the version of the next release of Neurotrader, because a plugin that is built from
+`dev` must not state a release that does not contain its code.
+
+A change that an author of a plugin can notice has a line in [CHANGELOG.md](CHANGELOG.md), in the
+same commit. A change that can stop a plugin from compiling, or that changes what it does, is
+listed there under "Breaking".
+
 ## Code style
 
 The sources are formatted by rustfmt with the settings of `rustfmt.toml`. Code and comments are up
