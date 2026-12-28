@@ -6,7 +6,7 @@ edition = "2024"
 name = "neurotrader-sdk"
 # The version of the release of Neurotrader that this SDK is made for (README, "Versions"). A plugin states it in its manifest, and
 # Neurotrader refuses one that was built for another release. CHANGELOG.md has an entry for it, and the tag of a release is `v` and this text.
-version = "0.1.0-beta.6"
+version = "0.1.0-beta.6.1"
 description = "The plugin SDK for Neurotrader algorithms."
 license = "MPL-2.0"
 repository = "https://github.com/sigmastone-io/neurotrader-sdk"
@@ -47,11 +47,12 @@ version = "1.29.0"
 
 # By tag, as the engine and the Data Plane take it: one release ships one catalog.
 [dependencies.neurotrader-market-data]
-tag = "v0.3.0"
+tag = "v0.3.1"
 git = "https://github.com/sigmastone-io/neurotrader-market-data.git"
 
+# By tag as well: a plugin gets the same crate whenever its author builds it.
 [dependencies.id-type]
-branch = "dev"
+tag = "v0.1.0"
 git = "https://github.com/sigmastone-io/id-type.git"
 
 [lib]

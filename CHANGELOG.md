@@ -6,6 +6,18 @@ A release of the SDK has the version of the release of Neurotrader that it is ma
 
 The changes under "Breaking" can stop your code from compiling or change what it does.
 
+## 0.1.0-beta.6.1
+
+This is a second release of the SDK for Neurotrader 0.1.0-beta.6. Neurotrader 0.1.0-beta.6 loads
+plugins that were built with either release. Nothing changes for the code of an algorithm.
+
+### Changed
+
+- The SDK names its dependency `id-type` by a tag and no longer by a branch. A plugin therefore gets
+  the same version of that crate whenever you build it.
+- The SDK uses release 0.3.1 of the market catalogue, `neurotrader-market-data`. The assets, the
+  venues and the instruments in it are the same as in release 0.3.0.
+
 ## 0.1.0-beta.6
 
 This is the first release of the SDK that has a tag. The changes are those since the SDK that
