@@ -42,11 +42,13 @@ pub struct Manifest {
     /// file is self-describing.
     pub abi_version: u32,
 
-    /// The SDK release the library was compiled with, as its crate version.
+    /// The SDK release the library was compiled with, [`SDK_VERSION`](super::SDK_VERSION) of its build.
     ///
-    /// Not a gate — [`abi_version`](Self::abi_version) is what decides whether a library may be
-    /// loaded. This is for the registry record and for a diagnosis: two plugins disagreeing about
-    /// something subtle is a very different investigation once you know one is three releases older.
+    /// The second gate, after [`abi_version`](Self::abi_version). A library carries the SDK's
+    /// indicators and its arithmetic, compiled in. If a later release corrects one of them, a library
+    /// built before it keeps the old values without a word, and no record shows the difference. A
+    /// host therefore refuses a library whose SDK was made for another release of Neurotrader, and
+    /// says which two versions met.
     pub sdk_version: String,
 
     /// Every algorithm this library publishes, each with the author-chosen
@@ -89,7 +91,7 @@ impl Manifest {
         Self {
             name: name.into(),
             abi_version: super::ABI_VERSION,
-            sdk_version: env!("CARGO_PKG_VERSION").to_owned(),
+            sdk_version: super::SDK_VERSION.to_owned(),
             algorithms,
             tools: Vec::new(),
             tool_inputs: Vec::new(),

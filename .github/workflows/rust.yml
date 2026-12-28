@@ -21,6 +21,16 @@ jobs:
     steps:
     - uses: actions/checkout@v7
 
+    # The tag of a release is the version of the crate, which a plugin states and Neurotrader compares.
+    - name: Hold a tag to the version of the crate
+      if: github.ref_type == 'tag'
+      run: |
+        version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+        if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          echo "The tag is $GITHUB_REF_NAME and Cargo.toml says $version"
+          exit 1
+        fi
+
     # The sibling crates are fetched over HTTPS. While they are private, a short-lived installation
     # token of the CI app, scoped to exactly these repositories and `contents: read`, is added to
     # that address for this job only, through git's environment rather than its global config.

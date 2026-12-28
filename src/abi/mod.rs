@@ -85,3 +85,14 @@ pub use status::Status;
 /// and the liabilities, cash split by settlement, the `Day` time in force, the fills of
 /// [`Method::Fills`], and the indicators a host computes.
 pub const ABI_VERSION: u32 = 3;
+
+/// The release of the SDK that this build is, such as `0.1.0-beta.6`.
+///
+/// A release of the SDK has the version of the release of Neurotrader that it is made for, and a
+/// further release of the SDK for the same Neurotrader adds one more number (`0.1.0-beta.6.1`). A
+/// library states it in its [manifest](Manifest::sdk_version), and a host reads it after
+/// [`ABI_VERSION`]: a library made for another release of Neurotrader is refused. The two versions
+/// answer different questions. [`ABI_VERSION`] says that the two sides can read each other's
+/// records. This one says that they were made from the same contract, with the same indicators,
+/// which no layout shows.
+pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");

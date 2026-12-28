@@ -241,12 +241,26 @@ fn the_library_reports_the_abi_it_was_built_against() {
     assert_eq!(nt_abi_version(), neurotrader_sdk::abi::ABI_VERSION);
 }
 
+/// A release has an entry in the changelog, and the README shows how to depend on it by its tag.
+#[test]
+fn the_documents_name_the_version_of_this_release() {
+    let version = neurotrader_sdk::abi::SDK_VERSION;
+    assert!(
+        include_str!("../CHANGELOG.md").contains(&format!("\n## {version}\n")),
+        "CHANGELOG.md has no entry for {version}"
+    );
+    assert!(
+        include_str!("../README.md").contains(&format!("tag = \"v{version}\"")),
+        "README.md does not name the tag of {version}"
+    );
+}
+
 #[test]
 fn the_manifest_lists_every_algorithm_the_library_publishes() {
     let manifest = manifest();
 
     assert_eq!(manifest.abi_version, neurotrader_sdk::abi::ABI_VERSION);
-    assert_eq!(manifest.sdk_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest.sdk_version, neurotrader_sdk::abi::SDK_VERSION);
     assert_eq!(manifest.algorithms.len(), 1);
     assert_eq!(manifest.algorithms[0].id, AlgorithmId::from(Uuid::from_u128(TOY_ID)));
     assert_eq!(manifest.algorithms[0].name, "Toy");
