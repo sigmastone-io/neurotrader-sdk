@@ -347,18 +347,19 @@ cargo test
 ```
 
 Rust 2024 edition; a toolchain of 1.85 or newer. The two git dependencies, `neurotrader-market-data`
-and `id-type`, are public and fetched over HTTPS.
+and `id-type`, are public and fetched over HTTPS. Both are named by the tag of a release.
 
 ## Versions
 
-A release of the SDK has the version of the release of Neurotrader that it is made for. The SDK
-0.1.0-beta.6 is made for Neurotrader 0.1.0-beta.6. Each release is a tag of this repository, and a
-plugin names the tag in its `Cargo.toml`:
+A release of the SDK has the version of the release of Neurotrader that it is made for. If the SDK is
+released again for the same Neurotrader, the version gets one more number at its end. This is the
+SDK 0.1.0-beta.6.1, the second release for Neurotrader 0.1.0-beta.6. Each release is a tag of this
+repository, and a plugin names the tag in its `Cargo.toml`:
 
 ```toml
 [dependencies.neurotrader-sdk]
 git = "https://github.com/sigmastone-io/neurotrader-sdk.git"
-tag = "v0.1.0-beta.6"
+tag = "v0.1.0-beta.6.1"
 ```
 
 **Build a plugin with the SDK that is made for the Neurotrader that runs it.** A plugin carries the
@@ -371,9 +372,8 @@ Suppose that a release corrects an indicator. A plugin that was built before it 
 the old values, and nothing in a run would show it.
 
 The SDK may be released again before the next release of Neurotrader, for example to correct an
-error message or a page of the documentation. The version then gets one more number, as in
-0.1.0-beta.6.1, and Neurotrader 0.1.0-beta.6 loads plugins that were built with either release.
-Such a release never changes the value of an indicator, the result of a calculation or the plugin
+error message or a page of the documentation. Neurotrader 0.1.0-beta.6 loads plugins that were built
+with the SDK 0.1.0-beta.6 and plugins that were built with the SDK 0.1.0-beta.6.1. Such a release never changes the value of an indicator, the result of a calculation or the plugin
 interface. A change of that kind waits for the next release of Neurotrader.
 
 ### The version of the plugin interface
